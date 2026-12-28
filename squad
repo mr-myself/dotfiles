@@ -1539,8 +1539,58 @@ LABEL="$5"
 # bound exists only so this script can never block forever.
 WAITER_GRACE_SECONDS=5
 
+# How often the role -> pane resolution below actually runs. See its call site:
+# it is an ERROR check, not the completion check, so spacing it out costs
+# nothing but a few seconds' notice on a path that almost never fires.
+PANE_CHECK_EVERY_SECONDS=10
+
 log() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+# A ONE-SECOND TICK THAT SPAWNS NOTHING.
+#
+# `sleep` is a process, and this loop runs one every second for as long as an
+# agent is working — times three roles, times every open squad. Measured on the
+# PO's machine: each waiter cost about four processes a second (this sleep plus
+# the pane resolution), and the machine was generating ~107 processes a second
+# around the clock, every one of them inspected by Gatekeeper and the endpoint
+# security agent. That is the load that eventually wedged it.
+#
+# `read -t` is a bash BUILTIN, so waiting on a descriptor that never becomes
+# readable costs nothing at all. The descriptor is a FIFO whose write end we
+# hold open ourselves: nothing ever writes to it, so the read always waits out
+# its timeout, and because the write end is open it never reports EOF either
+# (which would spin this loop).
+#
+# The interval is UNCHANGED at one second. This is deliberate: the loop polls
+# for completion, so the tick interval IS the handoff latency, and `tmux
+# wait-for` does not shorten it — the waiter exiting is itself only noticed by
+# the next poll. Making the wait cheap is free; making it longer would slow
+# every round of every squad.
+TICK_FD=
+_open_tick_fd() {
+  local fifo
+  fifo="$(mktemp -u "${TMPDIR:-/tmp}/squad-tick.XXXXXX")" || return 1
+  mkfifo "$fifo" 2>/dev/null || return 1
+  # Read-write open so this shell holds both ends; the FIFO then needs no peer
+  # and can be unlinked at once, leaving nothing behind if we are killed.
+  exec 8<>"$fifo" 2>/dev/null || { rm -f "$fifo"; return 1; }
+  rm -f "$fifo"
+  TICK_FD=8
+}
+_open_tick_fd || TICK_FD=
+
+# Falls back to `sleep` when the FIFO could not be opened. Correctness must not
+# depend on the optimisation.
+tick() {
+  if [[ -n "$TICK_FD" ]]; then
+    # ALWAYS times out, which `read` reports as a non-zero status. Without the
+    # guard `set -e` would take that for a failure and exit the waiter.
+    read -r -t 1 -u "$TICK_FD" _ 2>/dev/null || true
+  else
+    sleep 1
+  fi
 }
 
 # COMPLETION IS THE STATUS FILE, NOT THE TMUX EVENT.
@@ -1670,8 +1720,19 @@ while :; do
     WAIT_PID=$!
   fi
 
-  # Resolved every iteration: the pane ID behind a role is not stable.
-  if ! "$SQUAD_DIR/squad-pane" "$ROLE" >/dev/null 2>&1; then
+  # The pane ID behind a role is not stable, so it is RESOLVED rather than
+  # remembered — but only every PANE_CHECK_EVERY_SECONDS, not every tick.
+  #
+  # This is an error check: it catches a pane that has vanished out from under a
+  # running step. Completion is detected by `status_ready` above, every second,
+  # so spacing this out delays nothing a squad normally does. Running it every
+  # second cost two processes a second per waiter (a shell for `squad-pane` plus
+  # its `tmux list-panes -a`) for a condition that almost never holds.
+  #
+  # `elapsed` starts at zero, so the first iteration still checks: a role that
+  # cannot be resolved at all is reported immediately, not ten seconds in.
+  if (( elapsed % PANE_CHECK_EVERY_SECONDS == 0 )) &&
+    ! "$SQUAD_DIR/squad-pane" "$ROLE" >/dev/null 2>&1; then
     release_waiter
     # The pane may have vanished only after the agent finished.
     if status_ready; then
@@ -1685,7 +1746,7 @@ while :; do
   if (( elapsed >= TIMEOUT_SECONDS )); then
     release_waiter
     # Re-read before giving up: the agent may have finished during the last
-    # sleep. Recording 124 over a real status would report a completed step as a
+    # tick. Recording 124 over a real status would report a completed step as a
     # timeout.
     if status_ready; then
       report_done
@@ -1695,7 +1756,7 @@ while :; do
     exit 0
   fi
 
-  sleep 1
+  tick
   ((elapsed += 1))
 done
 HELPER
