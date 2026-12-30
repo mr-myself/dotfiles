@@ -85,9 +85,9 @@ impossible rather than merely forbidden:
 - **`run-step`** launches a step in its pane and waits for it in ONE call
   (`run-step advisor`, `coder initial|fix`, `gates`, `reviews both`). The
   Manager's Bash tool timeout is raised to the squad's own wait timeout so
-  the call is never cut off at ten minutes. `gates` runs RuboCop, then
-  Brakeman and the extra gate side by side; `reviews` runs the two lenses
-  side by side from their two separate task files.
+  the call is never cut off at ten minutes. `gates` runs RuboCop, Brakeman and
+  the extra gate in one pane command; `reviews` runs the two lenses side by
+  side from their two separate task files.
 - **`stop-guard`**, a Claude Code `Stop` hook bound to the session through
   `--settings`, lets a turn end only after `await-po mark` (waiting for you)
   or `await-po done` (finished and reported), or when nothing is in flight -
@@ -100,8 +100,8 @@ rounds start a **fresh Coder session** by default (`SQUAD_CODER_FIX_SESSION`),
 the review lenses run at codex reasoning `high` (`SQUAD_REVIEW_REASONING`), and
 a pass reached in a delta round is followed by one full-diff confirmation round.
 
-A squad that coordinates other squads uses `launch-child`, `wait-child` and
-`tell-child` from its run directory; a child started that way reports to its
+A squad that coordinates other squads uses `launch-child`, `wait-child`,
+`tell-child` and `ack-child` from its run directory; a child started that way reports to its
 parent's `children/` directory every time it hands control over, and the
 parent's own turn guard holds it until every waiting child has an answer.
 

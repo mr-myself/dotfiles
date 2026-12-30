@@ -139,12 +139,13 @@ check_contains "gates print one line per passing gate" "$out" "- Brakeman: statu
 rub_end=$(awk '$1=="rubocop" && $2=="end" {print $3}' "$RUN/timeline.log")
 bra_start=$(awk '$1=="brakeman" && $2=="start" {print $3}' "$RUN/timeline.log")
 ext_start=$(awk '$1=="extra-gate" && $2=="start" {print $3}' "$RUN/timeline.log")
-if [[ -n "$rub_end" && -n "$bra_start" && -n "$ext_start" ]] && (( bra_start >= rub_end && ext_start >= rub_end )); then
-  ok "RuboCop finished before Brakeman and the extra gate started"
+bra_end=$(awk '$1=="brakeman" && $2=="end" {print $3}' "$RUN/timeline.log")
+if [[ -n "$rub_end" && -n "$bra_start" && -n "$ext_start" ]] && (( bra_start >= rub_end && ext_start >= bra_end )); then
+  ok "the gates ran strictly in order: RuboCop, Brakeman, extra gate"
 else
   no "gate ordering" "$(cat "$RUN/timeline.log")"
 fi
-if (( t1 - t0 <= 5 )); then ok "three one-second gates took $((t1 - t0))s (serial would be 3 plus handoffs)"; else no "gate overlap" "$((t1 - t0))s"; fi
+if (( t1 - t0 >= 3 && t1 - t0 <= 8 )); then ok "three one-second gates took $((t1 - t0))s in one Manager call"; else no "gate timing" "$((t1 - t0))s"; fi
 check_eq "the aggregate status file is written" "0" "$(cat "$RUN/gates-status.txt")"
 
 stub_gate extra-gate 7

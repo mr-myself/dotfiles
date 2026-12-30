@@ -118,6 +118,9 @@ printf 'coder initial\n2026-01-01 00:00:00\n' > "$GEN/step-inflight"
 out="$(guard "$INPUT_PLAIN")"
 check_eq "a stop with a step in flight is blocked" "block" "$(jq -r '.decision' <<< "$out")"
 check_contains "the block says how to re-attach" "$out" "run-step wait coder"
+guard "$INPUT_PLAIN" >/dev/null; guard "$INPUT_PLAIN" >/dev/null
+out="$(guard "$INPUT_PLAIN")"
+check_eq "even an in-flight block gives way after the reminder limit (never a hang)" "" "$out"
 rm -f "$GEN/step-inflight"
 
 printf 'AWAITING_PO=1\nAWAITING_PO_REASON=plan\\ approval\n' > "$GEN/awaiting-po.env"
@@ -238,6 +241,51 @@ out="$("$GEN/run-step" wait coder 2>&1)"
 check_contains "run-step wait re-attaches to the recorded step" "$out" "re-attaching to coder fix"
 check_nofile "...and clears the marker" "$GEN/step-inflight"
 
+# a timed-out wait keeps the step in flight; `wait` discards the stale 124
+cat > "$GEN/run-wait" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/run-wait.log"
+[[ -s "$2" ]] || printf '124\n' > "$2"
+exit 0
+STUB
+chmod +x "$GEN/run-wait"
+cat > "$GEN/send-to" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/send-to.log"
+if [[ "$1" == "--status-file" ]]; then rm -f "$2"; fi
+exit 0
+STUB
+chmod +x "$GEN/send-to"
+out="$("$GEN/run-step" coder fix 2>&1)"; rc=$?
+check_eq "a timed-out step returns 124" "124" "$rc"
+check_file "a timed-out step stays in flight" "$GEN/step-inflight"
+check_contains "...and says how to re-attach" "$out" "run-step wait coder"
+printf '0\n' > "$GEN/coder-status.txt.next"
+cat > "$GEN/run-wait" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/run-wait.log"
+printf 'status-on-entry=%s\n' "$(cat "$2" 2>/dev/null)" >> "$(dirname "$0")/run-wait.log"
+printf '0\n' > "$2"
+exit 0
+STUB
+chmod +x "$GEN/run-wait"
+out="$("$GEN/run-step" wait coder 2>&1)"; rc=$?
+check_eq "re-attaching after a timeout waits again and gets the real status" "0" "$rc"
+check_contains "the stale 124 was discarded before waiting" "$(cat "$GEN/run-wait.log")" "status-on-entry="
+check_nofile "...and the marker comes down on completion" "$GEN/step-inflight"
+cat > "$GEN/send-to" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/send-to.log"
+if [[ "$1" == "--status-file" ]]; then printf '0\n' > "$2"; fi
+exit 0
+STUB
+cat > "$GEN/run-wait" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/run-wait.log"
+exit 0
+STUB
+chmod +x "$GEN/send-to" "$GEN/run-wait"
+
 # gates: a failing gate prints its tail, a passing one a single line
 printf 'RuboCop skipped: not a Ruby project.\n' > "$GEN/rubocop-result.txt"; printf '0\n' > "$GEN/rubocop-status.txt"
 printf 'Brakeman skipped: no command.\n' > "$GEN/brakeman-result.txt"; printf '0\n' > "$GEN/brakeman-status.txt"
@@ -271,7 +319,7 @@ check_contains "reviews reminds of merge-reviews" "$out" "then run merge-reviews
 echo ""
 
 # ================================================================ run-gates ==
-echo "run-gates (RuboCop alone, then Brakeman and the extra gate together)"
+echo "run-gates (one pane command, three gates in order)"
 for g in rubocop brakeman extra-gate; do
   cat > "$GEN/run-$g" <<STUB
 #!/usr/bin/env bash
@@ -294,8 +342,9 @@ check_eq "run-gates writes the aggregate status file" "3" "$(cat "$GEN/gates-sta
 rub_end=$(awk '$1=="rubocop" && $2=="end" {print $3}' "$GEN/gates.log")
 bra_start=$(awk '$1=="brakeman" && $2=="start" {print $3}' "$GEN/gates.log")
 ext_start=$(awk '$1=="extra-gate" && $2=="start" {print $3}' "$GEN/gates.log")
-if (( bra_start >= rub_end && ext_start >= rub_end )); then ok "Brakeman and the extra gate start after RuboCop ends"; else no "Brakeman and the extra gate start after RuboCop ends" "$(cat "$GEN/gates.log")"; fi
-if (( t1 - t0 <= 3 )); then ok "Brakeman and the extra gate overlap (3 one-second gates took $((t1 - t0))s)"; else no "Brakeman and the extra gate overlap" "took $((t1 - t0))s, serial would be 3+"; fi
+bra_end=$(awk '$1=="brakeman" && $2=="end" {print $3}' "$GEN/gates.log")
+if (( bra_start >= rub_end && ext_start >= bra_end )); then ok "the gates run strictly one after another (no scanner reads a tree being rewritten)"; else no "gate ordering" "$(cat "$GEN/gates.log")"; fi
+if (( t1 - t0 >= 3 )); then ok "three one-second gates took $((t1 - t0))s (serial by design)"; else no "gates were overlapped" "took $((t1 - t0))s"; fi
 check_contains "run-gates signals its own event" "$(cat "$TMUX_STUB_LOG")" "wait-for -S squad-run-1-gates"
 check_contains "run-gates prefixes each gate's output" "$(cat "$ROOT/gates.out")" "[gates] extra-gate: 3"
 echo ""
@@ -344,10 +393,11 @@ check_eq "the pending file carries the reason (unquoted when sourced)" "which AP
 check_eq "the child's full report reaches the parent" "親へ: APIはどちらを使いますか？" \
   "$(head -n 1 "$PARENT/children/child-1.last-report.md")"
 
+printf 'NAME=lane\n' > "$PARENT/children/child-1.launched"
 out="$(printf '%s' '{"stop_hook_active":false,"last_assistant_message":"x"}' | "$PARENT/stop-guard")"
 check_eq "the parent cannot end its turn while a child waits" "block" "$(jq -r .decision <<< "$out")"
 check_contains "the block names the child and tell-child" "$out" "tell-child"
-check_contains "...and the child's id" "$out" "child-1 (awaiting: which API)"
+check_contains "...and the child's id" "$out" "child-1 (which API)"
 printf 'AWAITING_PO=1\n' > "$PARENT/awaiting-po.env"
 out="$(printf '%s' '{"stop_hook_active":false,"last_assistant_message":"x"}' | "$PARENT/stop-guard")"
 check_eq "...unless the parent is itself waiting for PO" "" "$out"
@@ -362,15 +412,38 @@ rm -f "$PARENT/children/child-1.pending"
 printf 'RUN_ID=child-1\nRUN_STATUS=closed\n' > "$CHILD/state.env"
 out="$("$PARENT/wait-child" child-1 5 2>&1)"; rc=$?
 check_eq "wait-child reports a closed child with status 3" "3" "$rc"
+check_file "a closed child counts as finished for the parent" "$PARENT/children/child-1.finished"
+rm -f "$PARENT/children/child-1.finished"
 printf 'RUN_ID=child-1\nRUN_STATUS=running\n' > "$CHILD/state.env"
 out="$("$PARENT/wait-child" child-1 2 2>&1)"; rc=$?
 check_eq "wait-child times out with 124" "124" "$rc"
 
-# done propagates as KIND=done
+# a child that is still working (no pending file) also holds the parent
+rm -f "$PARENT/children/child-1.pending" "$PARENT/stop-guard.count"
+out="$(printf '%s' '{"stop_hook_active":false,"last_assistant_message":"x"}' | "$PARENT/stop-guard")"
+check_eq "the parent cannot end its turn while a child is still working" "block" "$(jq -r .decision <<< "$out")"
+check_contains "...and is told to wait-child" "$out" "wait-child"
+
+# done propagates as KIND=done, and is acknowledged with ack-child
 rm -f "$CHILD/awaiting-po.env"
 printf 'RUN_DONE=1\nRUN_DONE_REASON=all\\ green\n' > "$CHILD/run-done.env"
 printf '%s' '{"stop_hook_active":false,"last_assistant_message":"finished"}' | "$CHILD/stop-guard" >/dev/null
 check_contains "a child's done is reported as done" "$(cat "$PARENT/children/child-1.pending")" "KIND=done"
+rm -f "$PARENT/stop-guard.count"
+out="$(printf '%s' '{"stop_hook_active":false,"last_assistant_message":"x"}' | "$PARENT/stop-guard")"
+check_contains "an unacknowledged completion holds the parent and names ack-child" "$out" "ack-child"
+out="$("$PARENT/wait-child" child-1 5 2>&1)"
+check_contains "wait-child points at ack-child for a finished child" "$out" "ack-child child-1"
+"$PARENT/ack-child" child-1 >/dev/null
+check_file "ack-child records the child as finished" "$PARENT/children/child-1.finished"
+check_nofile "ack-child consumes the pending completion" "$PARENT/children/child-1.pending"
+rm -f "$PARENT/stop-guard.count"
+out="$(printf '%s' '{"stop_hook_active":false,"last_assistant_message":"x"}' | "$PARENT/stop-guard")"
+check_eq "with every child finished the parent may end its turn (silent-stop rule aside)" "block" "$(jq -r .decision <<< "$out")"
+check_absent "...and the reason is no longer about children" "$out" "child"
+rm -f "$PARENT/children/child-1.finished"
+printf 'RUN_DONE=1\nRUN_DONE_REASON=all\\ green\n' > "$CHILD/run-done.env"
+printf '%s' '{"stop_hook_active":false,"last_assistant_message":"finished"}' | "$CHILD/stop-guard" >/dev/null
 
 # tell-child: the pane cannot be resolved under the tmux stub, so it must fail
 # closed rather than send into the void.
@@ -408,6 +481,17 @@ check_contains "...and says why" "$(sed -n 's/^review_scope_reason=//p' "$CD/sco
 "$GEN/capture-review-baseline" "$REPO" "$CD/baseline" 3 >/dev/null 2>&1
 classify
 check_eq "a pass at FULL scope does not trigger another confirmation" "no" "$(sed -n 's/^confirmation_round=//p' "$CD/scope")"
+# write-lens-result refuses a carry while review-scope.txt says confirmation_round=yes
+WL="$ROOT/wl"; mkdir -p "$WL"
+printf 'confirmation_round=yes\n' > "$WL/review-scope.txt"
+printf '{"verdict":"pass","summary":"ok","must_fix":[],"should_fix":[],"test_gaps":[]}\n' > "$WL/review-correctness-result.txt"
+printf '0\n' > "$WL/review-correctness-status.txt"
+out="$("$GEN/write-lens-result" correctness carried "$WL/review-correctness-result.txt" "$WL/review-correctness-status.txt" 3 2 2>&1)"; rc=$?
+check_eq "a carry is refused in a confirmation round" "4" "$rc"
+check_contains "...and says so" "$out" "confirmation round"
+printf 'confirmation_round=no\n' > "$WL/review-scope.txt"
+"$GEN/write-lens-result" correctness carried "$WL/review-correctness-result.txt" "$WL/review-correctness-status.txt" 3 2 >/dev/null 2>&1
+check_eq "the same carry is accepted outside a confirmation round" "0" "$?"
 echo ""
 
 printf 'passed %d, failed %d\n' "$PASS" "$FAIL"

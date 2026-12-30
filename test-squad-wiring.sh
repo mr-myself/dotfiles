@@ -1835,7 +1835,7 @@ check_contains "the prompt runs the gates before the review lenses" \
 check_contains "the prompt requires status 0 from the gates" \
   "$PROMPT" "run-step gates' and require status 0"
 check_contains "the prompt names the extra gate as one of the three" \
-  "$PROMPT" "then Brakeman and the extra gate side by side"
+  "$PROMPT" "then Brakeman, then the extra gate"
 check_contains "the gates helper invokes the generated extra gate helper" \
   "$(cat "$GEN/run-gates")" "run-extra-gate"
 check_contains "the prompt keeps it a gate, not a third lens" \
@@ -1973,10 +1973,11 @@ else
   # shared helpers, and that is the only thing making those assertions speak for
   # it too - so a regression landing in one script and not the other is caught
   # here rather than silently going unreviewed on the herdr side.
-  # classify-diff left this list when squad gained the confirmation round
-  # (a delta-round pass is re-read at full scope); squad-herdr is frozen and
-  # does not follow.
-  for shared in capture-review-baseline write-lens-result; do
+  # classify-diff and write-lens-result left this list when squad gained the
+  # confirmation round (a delta-round pass is re-read at full scope, and no
+  # lens may be carried forward in that round); squad-herdr is frozen and does
+  # not follow.
+  for shared in capture-review-baseline; do
     if diff -q "$GEN/$shared" "$HGEN/$shared" >/dev/null 2>&1; then
       ok "squad and squad-herdr generate an identical $shared"
     else

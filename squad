@@ -3071,6 +3071,15 @@ case "$KIND" in
       printf 'write-lens-result: ERROR: a carried lens needs the round it is carried FROM: %s\n' "$DETAIL" >&2
       exit 2
     }
+    # A confirmation round exists to re-read the FULL diff after a delta-scope
+    # pass, and right after such a pass every lens has a clean result and
+    # nothing has changed - exactly the shape the carry rule accepts. So in that
+    # round a carry is refused outright, or the round would confirm nothing.
+    SCOPE_FILE="$(dirname "$RESULT_FILE")/review-scope.txt"
+    if [[ -s "$SCOPE_FILE" ]] && grep -q '^confirmation_round=yes$' "$SCOPE_FILE"; then
+      printf 'write-lens-result: ERROR: this is a confirmation round (review-scope.txt), which re-reads the full diff; the %s lens cannot be carried forward here. Run it.\n' "$LENS" >&2
+      exit 4
+    fi
     [[ -s "$RESULT_FILE" ]] || {
       printf 'write-lens-result: ERROR: there is no previous %s result to carry forward: %s\n' "$LENS" "$RESULT_FILE" >&2
       exit 3
@@ -3976,7 +3985,7 @@ case "$STEP" in
   advisor)
     resolve advisor
     require_file "$T/advisor-task.txt" "the Advisor task file"
-    CMD="$T/run-advisor $T/advisor-task.txt $T/advisor-result.txt $STATUS $EVENT $T/plan-schema.json $T/title.txt"
+    printf -v CMD '%q ' "$T/run-advisor" "$T/advisor-task.txt" "$T/advisor-result.txt" "$STATUS" "$EVENT" "$T/plan-schema.json" "$T/title.txt"
     ;;
   coder)
     MODE="${1:-}"
@@ -3998,11 +4007,11 @@ case "$STEP" in
     fi
     printf '%s\n' "$SESSION" > "$T/coder-session.txt"
     LABEL="Coder ($MODE)"
-    CMD="$T/run-coder $T/coder-task.txt $T/coder-result.txt $STATUS $EVENT $SESSION $T/coder-schema.json $CODER_MODE $T/title.txt"
+    printf -v CMD '%q ' "$T/run-coder" "$T/coder-task.txt" "$T/coder-result.txt" "$STATUS" "$EVENT" "$SESSION" "$T/coder-schema.json" "$CODER_MODE" "$T/title.txt"
     ;;
   gates)
     resolve gates
-    CMD="$T/run-gates $STATUS $EVENT"
+    printf -v CMD '%q ' "$T/run-gates" "$STATUS" "$EVENT"
     ;;
   reviews)
     WHICH="${1:-both}"
@@ -4015,7 +4024,7 @@ case "$STEP" in
       require_file "$T/review-security-task.txt" "the security review task file"
     fi
     LABEL="Advisor reviews ($WHICH)"
-    CMD="$T/run-reviews $WHICH $STATUS $EVENT"
+    printf -v CMD '%q ' "$T/run-reviews" "$WHICH" "$STATUS" "$EVENT"
     ;;
   wait)
     WHAT="${1:-}"
@@ -4028,6 +4037,9 @@ case "$STEP" in
     ;;
 esac
 
+SHOW="$STEP"
+[[ "$STEP" == "wait" ]] && SHOW="$WHAT"
+SHOW_STEP="$SHOW"
 STARTED="$(date +%s)"
 if [[ "$LAUNCH" == "yes" ]]; then
   {
@@ -4042,17 +4054,30 @@ else
   else
     log "no step is recorded in flight; waiting on $LABEL anyway."
   fi
+  # A 124 in the status file was written by the WAITER, not by the agent: the
+  # previous wait gave up while the agent may still be working. Left in place
+  # it would make this wait return at once with the same stale timeout, so it
+  # is removed and the wait starts over. Any other status is the agent's own.
+  if [[ "$(head -n 1 "$STATUS" 2>/dev/null | tr -d '[:space:]')" == "124" ]]; then
+    log "the previous wait timed out; discarding that status and waiting again."
+    rm -f "$STATUS"
+  fi
 fi
 
 "$T/run-wait" "$EVENT" "$STATUS" "$ROLE" "$WAIT_TIMEOUT_SECONDS" "$LABEL"
-rm -f "$INFLIGHT"
 
 RC="$(head -n 1 "$STATUS" 2>/dev/null | tr -d '[:space:]')"
 [[ "$RC" =~ ^[0-9]+$ ]] || RC=1
+# The marker comes down on completion and on a dead pane. NOT on a timeout:
+# the agent may still be working, so the step is still in flight, and the
+# turn guard keeps the Manager from walking away from it.
+if [[ "$RC" != "124" ]]; then
+  rm -f "$INFLIGHT"
+fi
 ELAPSED=$(( $(date +%s) - STARTED ))
 printf '\n=== %s: status %s (%dm%02ds) ===\n' "$LABEL" "$RC" $((ELAPSED / 60)) $((ELAPSED % 60))
 case "$RC" in
-  124) printf 'The wait TIMED OUT after %s seconds. The agent may still be working; look at its pane before deciding anything.\n' "$WAIT_TIMEOUT_SECONDS" ;;
+  124) printf 'The wait TIMED OUT after %s seconds; the agent may still be working, so the step is still recorded in flight. Look at the %s pane: if it is still working, run '"'"'%s/run-step wait %s'"'"'; if it is dead or stuck, tell PO (await-po mark) and say so.\n' "$WAIT_TIMEOUT_SECONDS" "$ROLE" "$T" "$SHOW_STEP" ;;
   125) printf 'The %s pane is GONE. Report this to PO; the squad needs a resume.\n' "$ROLE" ;;
 esac
 
@@ -4072,8 +4097,6 @@ tail_on_failure() {
     printf '\n'
   fi
 }
-SHOW="$STEP"
-[[ "$STEP" == "wait" ]] && SHOW="$WHAT"
 case "$SHOW" in
   advisor)
     cat "$T/advisor-result.txt" 2>/dev/null || printf '(no result file)\n'
@@ -4109,15 +4132,14 @@ HELPER
     printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
     printf 'RUN_ID=%q\n' "$RUN_ID"
     cat <<'HELPER'
-# All three gates in one pane command: RuboCop first and alone, then Brakeman
-# and the extra gate side by side.
+# All three gates in one pane command, one after another: RuboCop, Brakeman,
+# the extra gate.
 #
-# RuboCop runs alone because it AUTOCORRECTS: a scanner reading the tree while
-# the formatter rewrites it would scan a tree nobody reviewed. The other two
-# only read, so they overlap. The three gates used to run one after another
-# through three separate launches and three separate waits; in a TypeScript
-# repository the Ruby gates skip in a second, so this is mostly about turning
-# three Manager round-trips into one.
+# Deliberately NOT in parallel. RuboCop autocorrects, and a project's extra
+# gate may carry a lint --fix of its own, so at no point may a scanner read a
+# tree another gate is rewriting. The win here is not overlap: the three gates
+# used to cost three separate launches, three waits and three Manager turns,
+# and now cost one.
 STATUS_FILE="$1"
 EVENT="$2"
 T="$SQUAD_DIR"
@@ -4149,19 +4171,15 @@ set_title "Gates since $(date '+%H:%M:%S')"
 prefix() { while IFS= read -r line; do printf '[%s] %s\n' "$1" "$line"; done; }
 status_of() { head -n 1 "$1" 2>/dev/null | tr -d '[:space:]'; }
 
-log ">>> RuboCop (alone, it autocorrects)"
+log ">>> RuboCop"
 "$T/run-rubocop" "$T/rubocop-command.txt" "$T/rubocop-result.txt" "$T/rubocop-status.txt" \
   "squad-$RUN_ID-rubocop" "$T/title.txt" 2>&1 | prefix rubocop || true
-
-log ">>> Brakeman and the extra gate, in parallel"
-( "$T/run-brakeman" "$T/brakeman-command.txt" "$T/brakeman-result.txt" "$T/brakeman-status.txt" \
-    "squad-$RUN_ID-brakeman" "$T/title.txt" 2>&1 | prefix brakeman ) &
-P_BRAKEMAN=$!
-( "$T/run-extra-gate" "$T/extra-gate-command.txt" "$T/extra-gate-result.txt" "$T/extra-gate-status.txt" \
-    "squad-$RUN_ID-extra-gate" "$T/title.txt" 2>&1 | prefix extra-gate ) &
-P_EXTRA=$!
-wait "$P_BRAKEMAN" || true
-wait "$P_EXTRA" || true
+log ">>> Brakeman"
+"$T/run-brakeman" "$T/brakeman-command.txt" "$T/brakeman-result.txt" "$T/brakeman-status.txt" \
+  "squad-$RUN_ID-brakeman" "$T/title.txt" 2>&1 | prefix brakeman || true
+log ">>> extra gate"
+"$T/run-extra-gate" "$T/extra-gate-command.txt" "$T/extra-gate-result.txt" "$T/extra-gate-status.txt" \
+  "squad-$RUN_ID-extra-gate" "$T/title.txt" 2>&1 | prefix extra-gate || true
 
 RC=0
 for gate in rubocop brakeman extra-gate; do
@@ -4291,12 +4309,25 @@ env_value() {
   [[ -f "$file" ]] || return 0
   ( set +u; . "$file" 2>/dev/null; printf '%s' "${!key:-}" )
 }
+# Every block consumes one reminder, whatever its reason, and after
+# MAX_REMINDERS the turn is allowed to end with a loud log line. A guard that
+# could hold a Manager forever - against a dead pane, a child that never
+# reports - would be worse than the stall it prevents.
+COUNT="$(head -n 1 "$T/stop-guard.count" 2>/dev/null | tr -d '[:space:]')"
+[[ "$COUNT" =~ ^[0-9]+$ ]] || COUNT=0
 block() {
-  note "BLOCK: $1"
-  jq -n --arg reason "$1" '{decision: "block", reason: $reason}'
+  if (( COUNT >= MAX_REMINDERS )); then
+    rm -f "$T/stop-guard.count"
+    note "ALLOW after $MAX_REMINDERS reminders, would have blocked: $1"
+    exit 0
+  fi
+  printf '%s\n' "$((COUNT + 1))" > "$T/stop-guard.count"
+  note "BLOCK ($((COUNT + 1))/$MAX_REMINDERS): $1"
+  jq -n --arg reason "$1 (reminder $((COUNT + 1)) of $MAX_REMINDERS)" '{decision: "block", reason: $reason}'
   exit 0
 }
 allow() {
+  rm -f "$T/stop-guard.count"
   note "allow: $1"
   exit 0
 }
@@ -4307,15 +4338,35 @@ if [[ -s "$T/step-inflight" ]]; then
   block "A step is IN FLIGHT: '$STEP' was launched and nothing is waiting for it. Run '$T/run-step wait ${STEP%% *}' now, then continue the workflow from its result. A turn must not end while a step is in flight."
 fi
 
-# 2. A child squad is waiting for this (parent) Manager, and PO is not the one
-#    being waited on.
-if [[ ! -e "$T/awaiting-po.env" ]] && compgen -G "$T/children/*.pending" >/dev/null 2>&1; then
-  PENDING=""
-  for f in "$T"/children/*.pending; do
-    id="$(basename "$f" .pending)"
-    PENDING="$PENDING $id ($(env_value "$f" KIND): $(env_value "$f" REASON))"
+# 2. Parent mode. A child that asked something must be answered (tell-child);
+#    a child that reported completion must be acknowledged (ack-child); and a
+#    child that is still working must be WAITED FOR (wait-child) - a parent
+#    that stops while children run is a parent nothing can wake. PO being
+#    awaited is the one exception, because the answer may have to come from PO.
+if [[ ! -e "$T/awaiting-po.env" ]] && compgen -G "$T/children/*.launched" >/dev/null 2>&1; then
+  ASKING=""; FINISHED_UNACKED=""; RUNNING=""
+  for f in "$T"/children/*.launched; do
+    id="$(basename "$f" .launched)"
+    [[ -e "$T/children/$id.finished" ]] && continue
+    if [[ -s "$T/children/$id.pending" ]]; then
+      if [[ "$(env_value "$T/children/$id.pending" KIND)" == "done" ]]; then
+        FINISHED_UNACKED="$FINISHED_UNACKED $id"
+      else
+        ASKING="$ASKING $id ($(env_value "$T/children/$id.pending" REASON))"
+      fi
+    elif ! grep -q '^RUN_STATUS=closed' "$(dirname "$T")/$id/state.env" 2>/dev/null; then
+      RUNNING="$RUNNING $id"
+    fi
   done
-  block "Child squad(s) are waiting for you:$PENDING. For each, read '$T/children/<run-id>.last-report.md' and answer with '$T/tell-child <run-id> <your reply>'. If you need PO's decision first, ask PO and run '$T/await-po mark <reason>' instead."
+  if [[ -n "$ASKING" ]]; then
+    block "Child squad(s) are waiting for an answer:$ASKING. For each, read '$T/children/<run-id>.last-report.md' and answer with '$T/tell-child <run-id> <your reply>'. If you need PO's decision first, ask PO and run '$T/await-po mark <reason>' instead."
+  fi
+  if [[ -n "$FINISHED_UNACKED" ]]; then
+    block "Child squad(s) reported completion:$FINISHED_UNACKED. Read '$T/children/<run-id>.last-report.md', then acknowledge each with '$T/ack-child <run-id>' (or send follow-up work with tell-child)."
+  fi
+  if [[ -n "$RUNNING" ]]; then
+    block "Child squad(s) are still working:$RUNNING. A parent does not end its turn while a child runs - nothing could wake you when it reports. Run '$T/wait-child <run-id>' and continue from what it prints."
+  fi
 fi
 
 # 3. Control was handed over. Record the report, tell the parent if there is
@@ -4338,20 +4389,11 @@ if [[ -e "$T/awaiting-po.env" || -e "$T/run-done.env" ]]; then
       printf 'REPORT=%q\n' "$PARENT_DIR/children/$RUN_ID.last-report.md"
     } > "$TMP" && mv -f "$TMP" "$PARENT_DIR/children/$RUN_ID.pending"
   fi
-  rm -f "$T/stop-guard.count"
   if [[ -e "$T/run-done.env" ]]; then allow "handed over (done)"; else allow "handed over (awaiting-po)"; fi
 fi
 
-# 4. A silent stop. Remind, up to a limit - a guard that could never be
-#    satisfied would be worse than the stall it prevents.
-COUNT="$(head -n 1 "$T/stop-guard.count" 2>/dev/null | tr -d '[:space:]')"
-[[ "$COUNT" =~ ^[0-9]+$ ]] || COUNT=0
-if (( COUNT >= MAX_REMINDERS )); then
-  rm -f "$T/stop-guard.count"
-  allow "silent stop allowed after $MAX_REMINDERS reminders"
-fi
-printf '%s\n' "$((COUNT + 1))" > "$T/stop-guard.count"
-block "You are ending your turn without handing control to anyone - that is how a squad stalls for hours. Do exactly one of these now: (a) still working: run the next step (run-step ...) and continue; (b) waiting for PO (a question, an approval, a decision): run '$T/await-po mark <short reason>' and then stop; (c) finished and reported to PO: run '$T/await-po done <one-line summary>' and then stop. Reminder $((COUNT + 1)) of $MAX_REMINDERS."
+# 4. A silent stop.
+block "You are ending your turn without handing control to anyone - that is how a squad stalls for hours. Do exactly one of these now: (a) still working: run the next step (run-step ...) and continue; (b) waiting for PO (a question, an approval, a decision): run '$T/await-po mark <short reason>' and then stop; (c) finished and reported to PO: run '$T/await-po done <one-line summary>' and then stop."
 HELPER
   } > "$SQUAD_DIR/stop-guard"
   chmod +x "$SQUAD_DIR/stop-guard"
@@ -4489,7 +4531,11 @@ show() {
   cat "$PENDING"
   printf -- '--- last report ---\n'
   cat "$SQUAD_DIR/children/$CHILD.last-report.md" 2>/dev/null || printf '(no report captured)\n'
-  printf '\nAnswer with: %s/tell-child %s <reply>\n' "$SQUAD_DIR" "$CHILD"
+  if [[ "$( ( set +u; . "$PENDING" 2>/dev/null; printf '%s' "${KIND:-}" ) )" == "done" ]]; then
+    printf '\nThe child is DONE. Acknowledge with: %s/ack-child %s   (or send follow-up work with tell-child)\n' "$SQUAD_DIR" "$CHILD"
+  else
+    printf '\nAnswer with: %s/tell-child %s <reply>\n' "$SQUAD_DIR" "$CHILD"
+  fi
 }
 elapsed=0
 printf '[%s] waiting for child %s (timeout %ss)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$CHILD" "$TIMEOUT"
@@ -4497,6 +4543,7 @@ while :; do
   if [[ -s "$PENDING" ]]; then show; exit 0; fi
   if grep -q '^RUN_STATUS=closed' "$CHILD_STATE" 2>/dev/null; then
     printf 'child %s is CLOSED (squad close was run on it) and left no pending question.\n' "$CHILD"
+    printf 'CLOSED_AT=%q\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$SQUAD_DIR/children/$CHILD.finished"
     exit 3
   fi
   if (( elapsed >= TIMEOUT )); then
@@ -4544,6 +4591,30 @@ printf '[%s] delivered %s characters to child %s (pane %s)\n' "$(date '+%Y-%m-%d
 HELPER
   } > "$SQUAD_DIR/tell-child"
   chmod +x "$SQUAD_DIR/tell-child"
+
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    cat <<'HELPER'
+# Acknowledge a child's completion report without sending it anything.
+#
+#   ack-child <child-run-id>
+#
+# tell-child is for a child that asked something; a child that is DONE needs
+# no new prompt - sending one would wake it, clear its done state and produce
+# another report. This consumes the pending completion and records the child
+# as finished, which is what lets the parent's turn end.
+[[ $# -eq 1 ]] || { printf 'Usage: ack-child <child-run-id>\n' >&2; exit 2; }
+CHILD="$1"
+[[ -e "$SQUAD_DIR/children/$CHILD.launched" ]] || { printf 'Error: %s is not a child of this squad.\n' "$CHILD" >&2; exit 2; }
+printf 'ACKED_AT=%q\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$SQUAD_DIR/children/$CHILD.finished"
+rm -f "$SQUAD_DIR/children/$CHILD.pending"
+printf 'child %s acknowledged as finished; its report stays at %s/children/%s.last-report.md\n' \
+  "$CHILD" "$SQUAD_DIR" "$CHILD"
+HELPER
+  } > "$SQUAD_DIR/ack-child"
+  chmod +x "$SQUAD_DIR/ack-child"
 }
 
 # --- Manager system prompt ----------------------------------------------------
@@ -4648,9 +4719,9 @@ likewise takes a role, not a pane ID.
   It notifies PO on the desktop and badges the window. A finished squad that
   says nothing is one PO has to come and ask "is it done yet?".
 - After each Coder run and BEFORE the review lenses, ALWAYS run
-  '$SQUAD_DIR/run-step gates' and require status 0. It runs the three gates:
-  RuboCop (autocorrect and verification on the changed Rails/Ruby files only),
-  then Brakeman and the extra gate side by side. Brakeman scans the WHOLE
+  '$SQUAD_DIR/run-step gates' and require status 0. It runs the three gates in
+  one pane command: RuboCop (autocorrect and verification on the changed
+  Rails/Ruby files only), then Brakeman, then the extra gate. Brakeman scans the WHOLE
   application, because it is a dataflow scanner and a warning often surfaces in
   code this change never touched. The extra gate is ONE project-defined command
   over the whole repository; outside a Ruby project it is usually the ONLY gate
@@ -4905,9 +4976,10 @@ every fix:
 
   '$SQUAD_DIR/run-step' gates
 
-One call runs all three gates and returns when they are done: RuboCop first and
-alone (it autocorrects, so nothing may read the tree while it rewrites), then
-Brakeman and the extra gate side by side. Status 0 means every gate passed or
+One call runs all three gates one after another and returns when they are
+done: RuboCop, then Brakeman, then the extra gate (never overlapped: RuboCop
+and a project's lint may rewrite files, and a scanner must read a settled
+tree). Status 0 means every gate passed or
 was skipped because the project has no such tool. For a failing gate it prints
 the last 80 lines of that gate's log; the full logs are
 $SQUAD_DIR/rubocop-result.txt, $SQUAD_DIR/brakeman-result.txt and
@@ -5001,7 +5073,8 @@ and review-scope.txt says review_mode=delta, do not finish: run one more review
 round. classify-diff sees the delta pass and makes that round a FULL round
 (confirmation_round=yes in the scope file), both lenses over the whole change.
 A pass at FULL scope is the only final pass. If the confirmation round finds
-must_fix, that is an ordinary fix round. Measured: seven delta rounds in a row
+must_fix, that is an ordinary fix round. In a confirmation round NO lens may be
+carried forward - both run, and write-lens-result refuses a carry there. Measured: seven delta rounds in a row
 converged on the one file the last fix touched, and the PR reviewer then found
 six defects in the parts no delta round had looked at again.
 
@@ -5260,6 +5333,7 @@ sleep:
   '$SQUAD_DIR/launch-child' '<short window name>' '<task text for the child>'
   '$SQUAD_DIR/wait-child' <child-run-id>
   '$SQUAD_DIR/tell-child' <child-run-id> '<reply>'
+  '$SQUAD_DIR/ack-child' <child-run-id>
 
 launch-child starts a full squad in a new window of this tmux session, forked
 from the original repository's HEAD, and prints the child's run id. Write the
@@ -5267,9 +5341,11 @@ child's brief into a file under $SQUAD_DIR first and point the task text at it.
 wait-child blocks until that child hands control over - a question for you, or
 its completion - and prints the child's full last report; its exit status is 0
 then, 3 if the child was closed, 124 on timeout. tell-child delivers your reply
-into the child's Manager as if PO had typed it. The turn guard will not let you
-end a turn while a child is waiting for an answer, unless you are yourself
-waiting for PO.
+into the child's Manager as if PO had typed it; ack-child acknowledges a child
+that reported completion without waking it. The turn guard will not let you
+end a turn while a child is waiting for an answer, has an unacknowledged
+completion, or is still working - run wait-child instead - unless you are
+yourself waiting for PO.
 
 ## Workflow
 
