@@ -4436,16 +4436,39 @@ HELPER
   } > "$SQUAD_DIR/on-po-message"
   chmod +x "$SQUAD_DIR/on-po-message"
 
+  # --- on-ask-po (Claude Code PreToolUse hook on AskUserQuestion) --------------
+  # The Manager may ask PO through Claude Code's own question dialog instead of
+  # prose. That blocks inside the turn, so the stop guard never sees it, and
+  # the answer is not a prompt submission, so on-po-message never fires. These
+  # two hooks make that channel behave like the prose one: the badge goes up
+  # when the dialog opens and comes down when it is answered.
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -uo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    cat <<'HELPER'
+cat >/dev/null
+if [[ ! -e "$SQUAD_DIR/awaiting-po.env" ]]; then
+  "$SQUAD_DIR/await-po" mark 'PO への質問' >/dev/null 2>&1 || true
+fi
+exit 0
+HELPER
+  } > "$SQUAD_DIR/on-ask-po"
+  chmod +x "$SQUAD_DIR/on-ask-po"
+
   # --- manager-settings.json ----------------------------------------------------
   # Passed to claude with --settings, so the hooks bind to THIS session only and
   # nothing is written into ~/.claude or the repository.
   jq -n \
     --arg stop "$(printf '%q' "$SQUAD_DIR/stop-guard")" \
-    --arg prompt "$(printf '%q' "$SQUAD_DIR/on-po-message")" '
+    --arg prompt "$(printf '%q' "$SQUAD_DIR/on-po-message")" \
+    --arg ask "$(printf '%q' "$SQUAD_DIR/on-ask-po")" '
     {
       hooks: {
         Stop: [ { hooks: [ { type: "command", command: $stop, timeout: 20 } ] } ],
-        UserPromptSubmit: [ { hooks: [ { type: "command", command: $prompt, timeout: 20 } ] } ]
+        UserPromptSubmit: [ { hooks: [ { type: "command", command: $prompt, timeout: 20 } ] } ],
+        PreToolUse: [ { matcher: "AskUserQuestion", hooks: [ { type: "command", command: $ask, timeout: 20 } ] } ],
+        PostToolUse: [ { matcher: "AskUserQuestion", hooks: [ { type: "command", command: $prompt, timeout: 20 } ] } ]
       }
     }' > "$SQUAD_DIR/manager-settings.json"
 

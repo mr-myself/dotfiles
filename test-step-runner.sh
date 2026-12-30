@@ -71,6 +71,18 @@ check_eq "the Stop hook points at the generated stop-guard" "$GEN/stop-guard" \
   "$(jq -r '.hooks.Stop[0].hooks[0].command' "$GEN/manager-settings.json")"
 check_eq "the UserPromptSubmit hook points at on-po-message" "$GEN/on-po-message" \
   "$(jq -r '.hooks.UserPromptSubmit[0].hooks[0].command' "$GEN/manager-settings.json")"
+check_eq "opening the question dialog raises the badge" "AskUserQuestion:$GEN/on-ask-po" \
+  "$(jq -r '.hooks.PreToolUse[0] | "\(.matcher):\(.hooks[0].command)"' "$GEN/manager-settings.json")"
+check_eq "answering the question dialog lowers it" "AskUserQuestion:$GEN/on-po-message" \
+  "$(jq -r '.hooks.PostToolUse[0] | "\(.matcher):\(.hooks[0].command)"' "$GEN/manager-settings.json")"
+rm -f "$GEN/awaiting-po.env"
+printf '{"tool_name":"AskUserQuestion"}' | "$GEN/on-ask-po"
+check_file "on-ask-po marks the run as awaiting PO" "$GEN/awaiting-po.env"
+check_contains "...with a generic reason" "$(cat "$GEN/awaiting-po.env")" "PO"
+printf 'AWAITING_PO=1\nAWAITING_PO_REASON=specific\n' > "$GEN/awaiting-po.env"
+printf '{}' | "$GEN/on-ask-po"
+check_contains "on-ask-po keeps a reason the Manager already gave" "$(cat "$GEN/awaiting-po.env")" "specific"
+rm -f "$GEN/awaiting-po.env"
 PROMPT="$(cat "$GEN/manager-prompt.md")"
 check_contains "the prompt launches through run-step" "$PROMPT" "'$GEN/run-step' coder initial"
 check_contains "the prompt runs the gates through run-step" "$PROMPT" "'$GEN/run-step' gates"
