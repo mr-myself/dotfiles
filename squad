@@ -4326,9 +4326,9 @@ if [[ -e "$T/awaiting-po.env" || -e "$T/run-done.env" ]]; then
     mkdir -p "$PARENT_DIR/children"
     cp "$T/last-report.md" "$PARENT_DIR/children/$RUN_ID.last-report.md" 2>/dev/null || true
     if [[ -e "$T/run-done.env" ]]; then
-      KIND=done; REASON="$(env_value "$T/run-done.env" RUN_DONE_REASON)"
+      KIND="done"; REASON="$(env_value "$T/run-done.env" RUN_DONE_REASON)"
     else
-      KIND=awaiting; REASON="$(env_value "$T/awaiting-po.env" AWAITING_PO_REASON)"
+      KIND="awaiting"; REASON="$(env_value "$T/awaiting-po.env" AWAITING_PO_REASON)"
     fi
     TMP="$PARENT_DIR/children/$RUN_ID.pending.tmp.$$"
     {
@@ -4339,7 +4339,7 @@ if [[ -e "$T/awaiting-po.env" || -e "$T/run-done.env" ]]; then
     } > "$TMP" && mv -f "$TMP" "$PARENT_DIR/children/$RUN_ID.pending"
   fi
   rm -f "$T/stop-guard.count"
-  allow "handed over ($([[ -e "$T/run-done.env" ]] && printf done || printf awaiting-po))"
+  if [[ -e "$T/run-done.env" ]]; then allow "handed over (done)"; else allow "handed over (awaiting-po)"; fi
 fi
 
 # 4. A silent stop. Remind, up to a limit - a guard that could never be

@@ -74,6 +74,17 @@ jobs:
       - name: squad wiring
         run: ./test-squad-wiring.sh
 
+      - name: squad step runner (stubbed agents)
+        run: ./test-step-runner.sh
+
+      # The runtime suites need a real tmux server; the runner image carries
+      # none, and a private socket keeps them off anything else on the box.
+      - name: squad step runner (private tmux server)
+        run: |
+          command -v tmux >/dev/null || brew install tmux
+          ./test-run-wait.sh
+          ./test-step-integration.sh
+
       - name: vet wiring
         run: ./test-vet-wiring.sh
 
