@@ -69,6 +69,12 @@ Environment:
                             that changed a JS/TS file; one the project declared
                             itself always runs. Set it to the empty string to
                             turn the gate off.
+  SQUAD_MANAGER_MODEL       The Claude model the Manager runs on. Default opus:
+                            the Manager coordinates and reads, so it does not
+                            inherit whatever model your own Claude Code session
+                            is set to. Recorded per run, so a resume keeps it.
+  SQUAD_CODER_MODEL         The model for the Coder. Unset by default, which
+                            leaves Claude Code's own default in force.
   SQUAD_CODER_FIX_SESSION   fresh (default) or resume. fresh starts a new Coder
                             session for every fix round, handing it the findings
                             and the diff; resume continues the implementation
@@ -203,6 +209,8 @@ write_state() {
     # Set when this squad was started by another squad's launch-child helper.
     # The child's stop-guard reports to $SQUAD_RUN_ROOT/<PARENT_RUN_ID>/children.
     printf 'PARENT_RUN_ID=%q\n' "${PARENT_RUN_ID:-}"
+    printf 'MANAGER_MODEL=%q\n' "${MANAGER_MODEL:-opus}"
+    printf 'CODER_MODEL=%q\n' "${CODER_MODEL:-}"
     printf 'MANAGER_SESSION_ID=%q\n' "$MANAGER_SESSION_ID"
     printf 'CODER_SESSION_ID=%q\n' "$CODER_SESSION_ID"
     printf 'RUBOCOP_COMMAND=%q\n' "$RUBOCOP_COMMAND"
@@ -1535,9 +1543,11 @@ HELPER
 
   # --- Manager resume helper --------------------------------------------------
 
-  cat > "$SQUAD_DIR/run-manager-resume" <<'HELPER'
-#!/usr/bin/env bash
-set -euo pipefail
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'MANAGER_MODEL=%q\n' "${MANAGER_MODEL:-opus}"
+    cat <<'HELPER'
 WORKDIR="$1"
 PROMPT_FILE="$2"
 SESSION_ID="$3"
@@ -1571,11 +1581,13 @@ export BASH_DEFAULT_TIMEOUT_MS="$(( (WAIT_TIMEOUT_SECONDS + 300) * 1000 ))"
 export BASH_MAX_TIMEOUT_MS="$BASH_DEFAULT_TIMEOUT_MS"
 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 exec claude \
   --dangerously-skip-permissions \
+  --model "$MANAGER_MODEL" \
   --allowedTools "Bash Read Glob Grep WebFetch WebSearch" \
   --settings "$(dirname "$PROMPT_FILE")/manager-settings.json" \
   --append-system-prompt "$(cat "$PROMPT_FILE")" \
   --resume "$SESSION_ID"
 HELPER
+  } > "$SQUAD_DIR/run-manager-resume"
   chmod +x "$SQUAD_DIR/run-manager-resume"
 
   # --- Helper scripts (run in agent panes) ------------------------------------
@@ -1820,9 +1832,11 @@ HELPER
   } > "$SQUAD_DIR/run-wait"
   chmod +x "$SQUAD_DIR/run-wait"
 
-  cat > "$SQUAD_DIR/run-coder" <<'HELPER'
-#!/usr/bin/env bash
-set -euo pipefail
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'CODER_MODEL=%q\n' "${CODER_MODEL:-}"
+    cat <<'HELPER'
 TASK_FILE="$1"
 RESULT_FILE="$2"
 STATUS_FILE="$3"
@@ -1900,6 +1914,11 @@ else
   SESSION_ARGS=(--resume "$SESSION_ID")
   log ">>> Coder prompt sent (resuming fixed session $SESSION_ID)."
 fi
+# Unset leaves Claude Code's own default model in force; bash 3.2 cannot
+# expand an empty array under set -u, hence the string test.
+if [[ -n "$CODER_MODEL" ]]; then
+  SESSION_ARGS+=(--model "$CODER_MODEL")
+fi
 claude -p \
   --dangerously-skip-permissions \
   --append-system-prompt "Never run 'tmux kill-server' under any circumstances, with or without -L or TMUX_TMPDIR. Never run tmux commands that kill sessions, windows, panes, or servers unless the PO explicitly requests that exact tmux operation. If temporary tmux test servers are created, leave them running and report the cleanup command instead of executing it. Comment only what the code cannot say: no comment that restates the code, and none that narrates the change - the diff already says what changed. A comment must still make sense to someone reading the file months from now with no access to this squad, so never write a review checklist ID such as SEC-001, a review round or lens name, a squad or run ID, a squad artifact path, a date, or 'per PO request' into source code; give the reason the code is this way, or leave the comment out. Write code comments, commit messages and pull-request descriptions in English, unless the project's own rules or the language of the comments already in the files you edit call for another language, in which case follow the project." \
@@ -1928,6 +1947,7 @@ jq -c 'select(.type == "result") | (.structured_output // .result)' "$STREAM_FIL
   tail -n 1 > "$RESULT_FILE"
 log ">>> Coder finished."
 HELPER
+  } > "$SQUAD_DIR/run-coder"
   chmod +x "$SQUAD_DIR/run-coder"
 
   cat > "$SQUAD_DIR/run-advisor" <<'HELPER'
@@ -5638,6 +5658,8 @@ case "$1" in
     # $SQUAD_RUN_ROOT/<this id>/children. The real launch takes it from
     # SQUAD_PARENT_RUN_ID after validating it.
     PARENT_RUN_ID="${SQUAD_GEN_PARENT_RUN_ID:-}"
+    MANAGER_MODEL="${SQUAD_MANAGER_MODEL:-opus}"
+    CODER_MODEL="${SQUAD_CODER_MODEL:-}"
     WAIT_TIMEOUT_SECONDS="${SQUAD_WAIT_TIMEOUT_SECONDS:-7200}"
     [[ "$WAIT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || {
       echo "Error: SQUAD_WAIT_TIMEOUT_SECONDS must be a positive integer." >&2
@@ -5756,6 +5778,11 @@ else
 fi
 MANAGER_SESSION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
 CODER_SESSION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+# The Manager's model is pinned rather than inherited: it coordinates and
+# reads, and PO switching their own Claude Code to a larger model must not
+# silently switch every Manager with it.
+MANAGER_MODEL="${SQUAD_MANAGER_MODEL:-opus}"
+CODER_MODEL="${SQUAD_CODER_MODEL:-}"
 # A squad started by another squad's launch-child helper. Validated so that a
 # stray value cannot point the child's reports at a directory that is not a run.
 PARENT_RUN_ID=""
@@ -6174,6 +6201,8 @@ Brakeman command:  ${BRAKEMAN_COMMAND:-(none: not a Ruby project or Brakeman not
 Extra gate:        ${EXTRA_GATE_COMMAND:-(none: no package.json gate script and no SQUAD_EXTRA_GATE_COMMAND, extra gate is skipped)}$EXTRA_GATE_SCOPE_NOTE
 Wait timeout:      $WAIT_TIMEOUT_SECONDS seconds
 Review rounds:     $REVIEW_MAX_ROUNDS maximum
+Manager model:     $MANAGER_MODEL
+Coder model:       ${CODER_MODEL:-(Claude Code default)}
 Coder fix rounds:  ${SQUAD_CODER_FIX_SESSION:-fresh} session
 Review reasoning:  ${SQUAD_REVIEW_REASONING:-high}
 Parent squad:      ${PARENT_RUN_ID:-(none)}
@@ -6264,6 +6293,7 @@ CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
 BASH_DEFAULT_TIMEOUT_MS="$(( (WAIT_TIMEOUT_SECONDS + 300) * 1000 ))" \
 BASH_MAX_TIMEOUT_MS="$(( (WAIT_TIMEOUT_SECONDS + 300) * 1000 ))" \
 claude --dangerously-skip-permissions \
+  --model "$MANAGER_MODEL" \
   --allowedTools "Bash Read Glob Grep WebFetch WebSearch" \
   --settings "$SQUAD_DIR/manager-settings.json" \
   --append-system-prompt "$(cat "$SQUAD_DIR/manager-prompt.md")" \

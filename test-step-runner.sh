@@ -94,6 +94,13 @@ check_contains "the resume helper binds the session settings too" "$(cat "$GEN/r
 check_contains "run-review asks codex for the configured reasoning effort" "$(cat "$GEN/run-review")" \
   'model_reasoning_effort=\"$REVIEW_REASONING\"'
 check_contains "the reasoning effort defaults to high" "$(cat "$GEN/run-review")" "REVIEW_REASONING=high"
+check_contains "the Manager is pinned to a model instead of inheriting one" "$(cat "$SQUAD")" '--model "$MANAGER_MODEL"'
+check_contains "the Manager model defaults to opus" "$(cat "$SQUAD")" 'MANAGER_MODEL="${SQUAD_MANAGER_MODEL:-opus}"'
+check_contains "the resume helper carries the recorded Manager model" "$(cat "$GEN/run-manager-resume")" "MANAGER_MODEL=opus"
+check_contains "the Coder model is unset by default" "$(cat "$GEN/run-coder")" "CODER_MODEL=''"
+GEN_M="$SQUAD_STATE_ROOT/runs/run-model"
+SQUAD_CODER_MODEL=claude-sonnet-5 SQUAD_GEN_RUN_ID=run-model "$SQUAD" gen-helpers "$GEN_M" >/dev/null 2>&1
+check_contains "SQUAD_CODER_MODEL reaches the Coder launch" "$(cat "$GEN_M/run-coder")" "CODER_MODEL=claude-sonnet-5"
 echo ""
 
 # ============================================================== stop-guard ==
