@@ -69,6 +69,16 @@ Environment:
                             that changed a JS/TS file; one the project declared
                             itself always runs. Set it to the empty string to
                             turn the gate off.
+  SQUAD_CODER_FIX_SESSION   fresh (default) or resume. fresh starts a new Coder
+                            session for every fix round, handing it the findings
+                            and the diff; resume continues the implementation
+                            session, whose context was measured at a median of
+                            480k tokens per turn by the later rounds.
+  SQUAD_REVIEW_REASONING    codex reasoning effort for the two review lenses:
+                            low, medium, high (default) or xhigh.
+  SQUAD_PARENT_RUN_ID       Set by a parent squad's launch-child helper. The
+                            child reports to the parent's run directory whenever
+                            it hands control over; never set it by hand.
   SQUAD_STATE_ROOT          Where run state is kept. Default
                             ~/.local/state/squad.
   SQUAD_WORKTREE_ROOT       Where squad worktrees are created. Default
@@ -190,6 +200,9 @@ write_state() {
     printf 'SQUAD_BASE_REF=%q\n' "${SQUAD_BASE_REF:-}"
     printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
     printf 'WINDOW_SHORT_NAME=%q\n' "${WINDOW_SHORT_NAME:-squad}"
+    # Set when this squad was started by another squad's launch-child helper.
+    # The child's stop-guard reports to $SQUAD_RUN_ROOT/<PARENT_RUN_ID>/children.
+    printf 'PARENT_RUN_ID=%q\n' "${PARENT_RUN_ID:-}"
     printf 'MANAGER_SESSION_ID=%q\n' "$MANAGER_SESSION_ID"
     printf 'CODER_SESSION_ID=%q\n' "$CODER_SESSION_ID"
     printf 'RUBOCOP_COMMAND=%q\n' "$RUBOCOP_COMMAND"
@@ -357,6 +370,9 @@ close_window() {
 # marker and no badge, so removing the file directly is exactly right there.
 clear_awaiting_po() {
   local squad_dir="${1:-$SQUAD_DIR}"
+  # The done marker and the in-flight marker go with it: a run whose Manager
+  # has exited is neither reporting completion nor waiting on a step.
+  rm -f "$squad_dir/run-done.env" "$squad_dir/step-inflight"
   if [[ -x "$squad_dir/await-po" ]]; then
     "$squad_dir/await-po" clear 2>/dev/null || true
   else
@@ -1136,6 +1152,9 @@ SHORT_NAME_MAX_COLUMNS=20
 # would make the budget below a guess. To change it, change this one line - the
 # marker is never stored in the base name, so nothing else needs to agree.
 AWAITING_PO_MARKER='[?] '
+# Shown once the Manager has reported completion (await-po done). Same budget
+# rules as the awaiting marker; cleared the moment PO speaks again.
+DONE_MARKER='[ok] '
 
 # jq is used because it is already a hard dependency of squad and is
 # Unicode-aware, where the awk on macOS is not. `cut -c` counts CHARACTERS, so
@@ -1213,6 +1232,10 @@ case "${1:-}" in
       # which is why clearing the marker restores the full stored base.
       printf '%s%s\n' "$AWAITING_PO_MARKER" \
         "$(measure fit "$BASE" "$((SHORT_NAME_MAX_COLUMNS - MARKER_COLUMNS))")"
+    elif [[ -e "$SQUAD_DIR/run-done.env" ]]; then
+      MARKER_COLUMNS="$(measure width "$DONE_MARKER")"
+      printf '%s%s\n' "$DONE_MARKER" \
+        "$(measure fit "$BASE" "$((SHORT_NAME_MAX_COLUMNS - MARKER_COLUMNS))")"
     else
       measure fit "$BASE" "$SHORT_NAME_MAX_COLUMNS"
     fi
@@ -1250,6 +1273,7 @@ HELPER
 # be silent and free.
 
 MARKER="$SQUAD_DIR/awaiting-po.env"
+DONE_MARKER="$SQUAD_DIR/run-done.env"
 
 # Re-apply the window name for the CURRENT marker state.
 #
@@ -1299,7 +1323,7 @@ sanitize_reason() {
 # never make the Manager read an error, because a notification could not be
 # posted - so every path here ends in success.
 notify_po() {
-  local reason="$1" title message
+  local reason="$1" heading="${2:-squad: PO 待ち}" title message
   title="$(head -c 160 "$SQUAD_DIR/title.txt" 2>/dev/null | tr -d '\n\r' || true)"
   [[ -n "$title" ]] || title='squad'
   message="${reason:-PO の確認待ちです}"
@@ -1308,7 +1332,7 @@ notify_po() {
     # -activate brings iTerm forward when the notification is clicked, which
     # makes the notification itself the way back into the run.
     terminal-notifier \
-      -title 'squad: PO 待ち' \
+      -title "$heading" \
       -subtitle "$title" \
       -message "$message" \
       -group "squad-$SQUAD_DIR" \
@@ -1322,7 +1346,9 @@ notify_po() {
   local as_title as_message
   as_title="$(printf '%s' "$title" | sed 's/[\\"]/\\&/g')"
   as_message="$(printf '%s' "$message" | sed 's/[\\"]/\\&/g')"
-  osascript -e "display notification \"$as_message\" with title \"squad: PO 待ち\" subtitle \"$as_title\"" \
+  local as_heading
+  as_heading="$(printf '%s' "$heading" | sed 's/[\\"]/\\&/g')"
+  osascript -e "display notification \"$as_message\" with title \"$as_heading\" subtitle \"$as_title\"" \
     >/dev/null 2>&1 || true
   return 0
 }
@@ -1367,6 +1393,27 @@ case "${1:-}" in
     rm -f "$MARKER"
     apply_window_name >/dev/null || true
     ;;
+  done)
+    # The run is finished and reported. This is the counterpart of mark: the
+    # badge turns from "[?]" into "[ok]", the desktop is told, and stop-guard
+    # lets the turn end. Measured need: PO asking "おわった？" into a window that
+    # had finished hours earlier, because completion produced no signal.
+    shift
+    REASON="$(sanitize_reason "${*:-}")"
+    rm -f "$MARKER"
+    TMP="$DONE_MARKER.tmp.$$"
+    {
+      printf 'RUN_DONE=1\n'
+      printf 'RUN_DONE_AT=%q\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+      if [[ -n "$REASON" ]]; then
+        printf 'RUN_DONE_REASON=%q\n' "$REASON"
+      fi
+    } > "$TMP"
+    mv -f "$TMP" "$DONE_MARKER"
+    apply_window_name >/dev/null || true
+    notify_po "${REASON:-完了しました}" 'squad: 完了'
+    printf 'Done: %s\n' "${REASON:-(no summary)}"
+    ;;
   status)
     if [[ -e "$MARKER" ]]; then
       printf 'awaiting-po: YES\n'
@@ -1374,11 +1421,15 @@ case "${1:-}" in
     else
       printf 'awaiting-po: no\n'
     fi
+    if [[ -e "$DONE_MARKER" ]]; then
+      printf 'done: YES\n'
+      cat "$DONE_MARKER"
+    fi
     printf 'window name would be: %s\n' \
       "$("$SQUAD_DIR/window-name" display 2>/dev/null || printf '(unavailable)')"
     ;;
   *)
-    printf 'Usage: await-po <mark [reason...]|clear|status>\n' >&2
+    printf 'Usage: await-po <mark [reason...]|done [summary...]|clear|status>\n' >&2
     exit 2
     ;;
 esac
@@ -1513,9 +1564,15 @@ chmod +x "$GUARD_BIN/tmux"
 export PATH="$GUARD_BIN:$PATH"
 
 printf '[%s] Manager session resuming: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$SESSION_ID"
+# Same environment and session settings as the launch (see the launch for why).
+WAIT_TIMEOUT_SECONDS="$(sed -n 's/^WAIT_TIMEOUT_SECONDS=//p' "$(dirname "$PROMPT_FILE")/state.env" | head -n 1 | tr -d "'\"")"
+[[ "$WAIT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || WAIT_TIMEOUT_SECONDS=7200
+export BASH_DEFAULT_TIMEOUT_MS="$(( (WAIT_TIMEOUT_SECONDS + 300) * 1000 ))"
+export BASH_MAX_TIMEOUT_MS="$BASH_DEFAULT_TIMEOUT_MS"
 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 exec claude \
   --dangerously-skip-permissions \
   --allowedTools "Bash Read Glob Grep WebFetch WebSearch" \
+  --settings "$(dirname "$PROMPT_FILE")/manager-settings.json" \
   --append-system-prompt "$(cat "$PROMPT_FILE")" \
   --resume "$SESSION_ID"
 HELPER
@@ -1942,9 +1999,16 @@ log ">>> Advisor finished."
 HELPER
   chmod +x "$SQUAD_DIR/run-advisor"
 
-  cat > "$SQUAD_DIR/run-review" <<'HELPER'
-#!/usr/bin/env bash
-set -euo pipefail
+  # The lens reasoning effort is baked in at generation time. Measured on the
+  # run behind PR #2863: each codex lens spent ~300 reasoning tokens on a
+  # 21,780-line diff and finished in two minutes, and the PR-time reviewer then
+  # found six real defects it had missed. Review is 0.2% of a run's token cost,
+  # so this is the cheapest place to buy depth.
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'REVIEW_REASONING=%q\n' "${SQUAD_REVIEW_REASONING:-high}"
+    cat <<'HELPER'
 TASK_FILE="$1"
 RESULT_FILE="$2"
 STATUS_FILE="$3"
@@ -2002,7 +2066,7 @@ log ">>> Advisor $LENS review prompt sent."
 #   2. `exec review` silently ignores --output-schema (codex-cli 0.147.0): it
 #      writes prose into the -o file, which merge-reviews then rejects as not
 #      valid JSON. Plain `exec` honours the schema, as run-advisor does.
-codex -a never -s read-only exec \
+codex -a never -s read-only -c "model_reasoning_effort=\"$REVIEW_REASONING\"" exec \
   --json \
   --output-schema "$SCHEMA_FILE" \
   -o "$RESULT_FILE" \
@@ -2020,6 +2084,7 @@ codex -a never -s read-only exec \
 cat "$RESULT_FILE" 2>/dev/null || true
 log ">>> Advisor $LENS review finished."
 HELPER
+  } > "$SQUAD_DIR/run-review"
   chmod +x "$SQUAD_DIR/run-review"
 
   # classify-diff answers the two questions the review phase needs BEFORE it
@@ -2088,6 +2153,19 @@ CHANGED_FILES_FILE="$7"
   printf 'classify-diff: ERROR: not a directory: %s\n' "$WORKDIR" >&2
   exit 2
 }
+
+# What the PREVIOUS round did, read before the scope file is cleared below: a
+# delta round whose aggregate verdict was pass makes THIS round a full
+# confirmation round (see the review-mode section).
+PREV_REVIEW_MODE=""
+if [[ -s "$SCOPE_FILE" ]]; then
+  PREV_REVIEW_MODE="$(sed -n 's/^review_mode=//p' "$SCOPE_FILE" | head -n 1)"
+fi
+PREV_VERDICT=""
+PREV_RESULT="$(dirname "$SCOPE_FILE")/review-result.txt"
+if [[ -s "$PREV_RESULT" ]] && command -v jq >/dev/null 2>&1; then
+  PREV_VERDICT="$(jq -r '.verdict // ""' "$PREV_RESULT" 2>/dev/null || true)"
+fi
 
 # Clear the scope file FIRST, before anything can fail.
 #
@@ -2462,8 +2540,19 @@ REVIEW_MODE="full"
 DELTA_REASON="round 1: the first review of a run always reads the full uncommitted diff"
 BASELINE=""
 UNTRACKED_BASELINE=""
+CONFIRMATION_ROUND="no"
 
-if [[ "$ROUND" -gt 1 ]]; then
+# A pass reached at DELTA scope is provisional. Measured on the run behind PR
+# #2863: seven delta rounds in a row converged on the one file the last fix had
+# touched, the final pass never re-read the 112-file change, and the PR-time
+# reviewer then found six defects in the parts no delta round had looked at
+# again. So when the previous round was a delta round and its aggregate verdict
+# was pass, THIS round reads the full diff once more. A pass at full scope is
+# the only final pass; a must_fix here starts an ordinary fix round.
+if [[ "$ROUND" -gt 1 && "$PREV_REVIEW_MODE" == "delta" && "$PREV_VERDICT" == "pass" ]]; then
+  CONFIRMATION_ROUND="yes"
+  DELTA_REASON="confirmation round: the previous round passed at DELTA scope, so this round re-reads the FULL uncommitted diff before the pass can be final"
+elif [[ "$ROUND" -gt 1 ]]; then
   REVIEW_MODE="full"
   DELTA_REASON="no usable review baseline was found, so this round re-reads the full diff"
   if [[ -s "$BASELINE_FILE" ]]; then
@@ -2706,6 +2795,7 @@ trap 'rm -f "$SCOPE_TMP"' EXIT
   # NEVER recomputed on the delta: a documentation-only delta sitting on top of
   # a code change must still run the security lens.
   printf 'review_mode=%s\n' "$REVIEW_MODE"
+  printf 'confirmation_round=%s\n' "$CONFIRMATION_ROUND"
   printf 'review_baseline=%s\n' "$BASELINE"
   printf 'delta_file=%s\n' "$([[ "$REVIEW_MODE" == "delta" ]] && printf '%s' "$DELTA_FILE")"
   printf 'changed_files_file=%s\n' "$CHANGED_FILES_FILE"
@@ -3777,6 +3867,683 @@ fi
 exit "$GATE_STATUS"
 HELPER
   chmod +x "$SQUAD_DIR/run-extra-gate"
+
+  generate_step_helpers
+}
+
+# --- Step runner, turn guards and parent-mode helpers -------------------------
+# Everything here exists because of ONE measured failure mode. Across the
+# retained runs the Manager launched an agent with send-to and then ended its
+# turn without run-wait 34 times; the squad sat idle until a human typed. 53
+# hours in total, 76% of all wall-clock time spent waiting on nobody. The
+# Manager is an interactive claude session: once it ends a turn, nothing in the
+# world restarts it except a keystroke. Prompt rules ("ALWAYS run run-wait")
+# did not fix that, so these helpers make the stall structurally impossible:
+#
+#   run-step        launches AND waits in one call, so there is no moment
+#                   between the two in which a turn can end;
+#   stop-guard      a Claude Code Stop hook: a turn may only end when control
+#                   has been handed to PO (await-po mark / done) or when
+#                   nothing is in flight; otherwise the Manager is sent back;
+#   on-po-message   a UserPromptSubmit hook: lowers the awaiting badge and
+#                   resets the guard when PO speaks, which retires the "run
+#                   await-po clear at the start of every turn" rule.
+#
+# Parent mode (launch-child / wait-child / tell-child) gives a squad that
+# coordinates other squads a sanctioned channel. Without one, a parent Manager
+# was measured driving its children with sleep (71 calls), capture-pane (37)
+# and send-keys (26) - every one of them forbidden by its own prompt.
+generate_step_helpers() {
+  local coder_fix_session="${SQUAD_CODER_FIX_SESSION:-fresh}"
+  case "$coder_fix_session" in
+    fresh|resume) ;;
+    *)
+      echo "Error: SQUAD_CODER_FIX_SESSION must be 'fresh' or 'resume' (got '$coder_fix_session')." >&2
+      exit 1
+      ;;
+  esac
+  local parent_dir=""
+  if [[ -n "${PARENT_RUN_ID:-}" ]]; then
+    parent_dir="$SQUAD_RUN_ROOT/$PARENT_RUN_ID"
+  fi
+
+  # --- run-step ---------------------------------------------------------------
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    printf 'RUN_ID=%q\n' "$RUN_ID"
+    printf 'CODER_SESSION_ID=%q\n' "$CODER_SESSION_ID"
+    printf 'WAIT_TIMEOUT_SECONDS=%q\n' "$WAIT_TIMEOUT_SECONDS"
+    printf 'CODER_FIX_SESSION=%q\n' "$coder_fix_session"
+    cat <<'HELPER'
+# Launch one step in its agent pane and WAIT for it, in one call.
+#
+#   run-step advisor                         plan: advisor-task.txt -> advisor-result.txt
+#   run-step coder initial|fix               coder-task.txt -> coder-result.txt
+#   run-step gates                           RuboCop, then Brakeman and the extra gate in parallel
+#   run-step reviews [both|correctness|security]
+#                                            the selected lenses, in parallel, independently
+#   run-step wait <advisor|coder|gates|reviews>
+#                                            re-attach to a step that is already in flight
+#
+# It does not return until the step has written its status, and it prints the
+# status and the result, so one call replaces send-to + run-wait + two cats.
+# The exit status is the step's own status: 0 means the step passed.
+#
+# $SQUAD_DIR/step-inflight names the step between launch and completion. If
+# this process is killed mid-wait (a tool timeout, an interrupt), the file
+# stays, and stop-guard refuses to let the turn end until `run-step wait`
+# has collected the result.
+
+T="$SQUAD_DIR"
+INFLIGHT="$T/step-inflight"
+
+log() { printf '[%s] run-step: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+usage() {
+  printf 'Usage: run-step advisor | coder initial|fix | gates | reviews [both|correctness|security] | wait <advisor|coder|gates|reviews>\n' >&2
+  exit 2
+}
+require_file() {
+  [[ -s "$1" ]] || { log "ERROR: $2 is missing or empty: $1"; exit 2; }
+}
+
+STEP="${1:-}"
+[[ -n "$STEP" ]] || usage
+shift
+LAUNCH=yes
+MODE=""
+WHICH=""
+
+resolve() {
+  # Maps a step name to its role, event, status file and label. The event
+  # names for advisor/coder are the ones the per-agent helpers already signal;
+  # gates and reviews have aggregate events of their own.
+  case "$1" in
+    advisor)
+      ROLE=advisor; EVENT="squad-$RUN_ID-plan"; STATUS="$T/advisor-status.txt"; LABEL="Advisor planning" ;;
+    coder)
+      ROLE=coder; EVENT="squad-$RUN_ID-coder"; STATUS="$T/coder-status.txt"; LABEL="Coder" ;;
+    gates)
+      ROLE=coder; EVENT="squad-$RUN_ID-gates"; STATUS="$T/gates-status.txt"; LABEL="Gates" ;;
+    reviews)
+      ROLE=advisor; EVENT="squad-$RUN_ID-reviews"; STATUS="$T/reviews-status.txt"; LABEL="Advisor reviews" ;;
+    *) usage ;;
+  esac
+}
+
+case "$STEP" in
+  advisor)
+    resolve advisor
+    require_file "$T/advisor-task.txt" "the Advisor task file"
+    CMD="$T/run-advisor $T/advisor-task.txt $T/advisor-result.txt $STATUS $EVENT $T/plan-schema.json $T/title.txt"
+    ;;
+  coder)
+    MODE="${1:-}"
+    case "$MODE" in initial|fix) ;; *) usage ;; esac
+    resolve coder
+    require_file "$T/coder-task.txt" "the Coder task file"
+    if [[ "$MODE" == "initial" ]]; then
+      SESSION="$CODER_SESSION_ID"; CODER_MODE=initial
+    elif [[ "$CODER_FIX_SESSION" == "resume" ]]; then
+      SESSION="$(head -n 1 "$T/coder-session.txt" 2>/dev/null || true)"
+      SESSION="${SESSION:-$CODER_SESSION_ID}"; CODER_MODE=resume
+    else
+      # A FRESH session per fix round, by default. Measured on the retained
+      # runs: a Coder resumed round after round reached a median context of
+      # 480k tokens and a peak of 962k, paying for all of it on every turn,
+      # while the fix itself needs the findings, the task and the diff - all of
+      # which are on disk. SQUAD_CODER_FIX_SESSION=resume restores the old way.
+      SESSION="$(uuidgen | tr '[:upper:]' '[:lower:]')"; CODER_MODE=initial
+    fi
+    printf '%s\n' "$SESSION" > "$T/coder-session.txt"
+    LABEL="Coder ($MODE)"
+    CMD="$T/run-coder $T/coder-task.txt $T/coder-result.txt $STATUS $EVENT $SESSION $T/coder-schema.json $CODER_MODE $T/title.txt"
+    ;;
+  gates)
+    resolve gates
+    CMD="$T/run-gates $STATUS $EVENT"
+    ;;
+  reviews)
+    WHICH="${1:-both}"
+    case "$WHICH" in both|correctness|security) ;; *) usage ;; esac
+    resolve reviews
+    if [[ "$WHICH" != "security" ]]; then
+      require_file "$T/review-correctness-task.txt" "the correctness review task file"
+    fi
+    if [[ "$WHICH" != "correctness" ]]; then
+      require_file "$T/review-security-task.txt" "the security review task file"
+    fi
+    LABEL="Advisor reviews ($WHICH)"
+    CMD="$T/run-reviews $WHICH $STATUS $EVENT"
+    ;;
+  wait)
+    WHAT="${1:-}"
+    [[ -n "$WHAT" ]] || usage
+    resolve "$WHAT"
+    LAUNCH=no
+    ;;
+  *)
+    usage
+    ;;
+esac
+
+STARTED="$(date +%s)"
+if [[ "$LAUNCH" == "yes" ]]; then
+  {
+    printf '%s\n' "$STEP${MODE:+ $MODE}${WHICH:+ $WHICH}"
+    printf '%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+  } > "$INFLIGHT"
+  log "launching $LABEL in the $ROLE pane; this call returns when it is done."
+  "$T/send-to" --status-file "$STATUS" "$ROLE" "$CMD"
+else
+  if [[ -s "$INFLIGHT" ]]; then
+    log "re-attaching to $(head -n 1 "$INFLIGHT") (launched $(sed -n 2p "$INFLIGHT"))."
+  else
+    log "no step is recorded in flight; waiting on $LABEL anyway."
+  fi
+fi
+
+"$T/run-wait" "$EVENT" "$STATUS" "$ROLE" "$WAIT_TIMEOUT_SECONDS" "$LABEL"
+rm -f "$INFLIGHT"
+
+RC="$(head -n 1 "$STATUS" 2>/dev/null | tr -d '[:space:]')"
+[[ "$RC" =~ ^[0-9]+$ ]] || RC=1
+ELAPSED=$(( $(date +%s) - STARTED ))
+printf '\n=== %s: status %s (%dm%02ds) ===\n' "$LABEL" "$RC" $((ELAPSED / 60)) $((ELAPSED % 60))
+case "$RC" in
+  124) printf 'The wait TIMED OUT after %s seconds. The agent may still be working; look at its pane before deciding anything.\n' "$WAIT_TIMEOUT_SECONDS" ;;
+  125) printf 'The %s pane is GONE. Report this to PO; the squad needs a resume.\n' "$ROLE" ;;
+esac
+
+# What gets printed. Agent results are bounded JSON and are printed whole. Gate
+# output is not: one extra-gate log in the retained runs was 400KB, and a
+# Manager that cats it reads ~100k tokens of passing test output. So a passing
+# gate prints one line and a failing gate prints its tail.
+tail_on_failure() {
+  local name="$1" status_file="$2" result_file="$3" st
+  st="$(head -n 1 "$status_file" 2>/dev/null | tr -d '[:space:]')"
+  st="${st:-missing}"
+  if [[ "$st" == "0" ]]; then
+    printf -- '- %s: status 0 - %s\n' "$name" "$(grep -m1 -E 'skipped|passed|exit status|No changed|target files' "$result_file" 2>/dev/null || printf 'passed')"
+  else
+    printf -- '- %s: status %s - FAILED. Last 80 lines of %s:\n' "$name" "$st" "$result_file"
+    tail -n 80 "$result_file" 2>/dev/null | sed 's/^/    /'
+    printf '\n'
+  fi
+}
+SHOW="$STEP"
+[[ "$STEP" == "wait" ]] && SHOW="$WHAT"
+case "$SHOW" in
+  advisor)
+    cat "$T/advisor-result.txt" 2>/dev/null || printf '(no result file)\n'
+    ;;
+  coder)
+    cat "$T/coder-result.txt" 2>/dev/null || printf '(no result file)\n'
+    ;;
+  gates)
+    tail_on_failure "RuboCop" "$T/rubocop-status.txt" "$T/rubocop-result.txt"
+    tail_on_failure "Brakeman" "$T/brakeman-status.txt" "$T/brakeman-result.txt"
+    tail_on_failure "Extra gate" "$T/extra-gate-status.txt" "$T/extra-gate-result.txt"
+    printf 'Full logs: %s/{rubocop,brakeman,extra-gate}-result.txt\n' "$T"
+    ;;
+  reviews)
+    for lens in correctness security; do
+      printf -- '--- %s lens: status %s ---\n' "$lens" "$(head -n 1 "$T/review-$lens-status.txt" 2>/dev/null | tr -d '[:space:]')"
+      cat "$T/review-$lens-result.txt" 2>/dev/null || printf '(no result file)\n'
+      printf '\n'
+    done
+    printf 'Next: record any lens that did not run with write-lens-result, then run merge-reviews, then capture-review-baseline.\n'
+    ;;
+esac
+printf '\n'
+exit "$RC"
+HELPER
+  } > "$SQUAD_DIR/run-step"
+  chmod +x "$SQUAD_DIR/run-step"
+
+  # --- run-gates (runs in the Coder pane) ---------------------------------------
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    printf 'RUN_ID=%q\n' "$RUN_ID"
+    cat <<'HELPER'
+# All three gates in one pane command: RuboCop first and alone, then Brakeman
+# and the extra gate side by side.
+#
+# RuboCop runs alone because it AUTOCORRECTS: a scanner reading the tree while
+# the formatter rewrites it would scan a tree nobody reviewed. The other two
+# only read, so they overlap. The three gates used to run one after another
+# through three separate launches and three separate waits; in a TypeScript
+# repository the Ruby gates skip in a second, so this is mostly about turning
+# three Manager round-trips into one.
+STATUS_FILE="$1"
+EVENT="$2"
+T="$SQUAD_DIR"
+
+log() { printf '[%s] gates: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+set_title() {
+  if [[ -n "${TMUX_PANE:-}" ]]; then
+    tmux select-pane -t "$TMUX_PANE" -T "Coder: $1"
+  else
+    tmux select-pane -T "Coder: $1"
+  fi
+}
+finish() {
+  rc=$?
+  trap - EXIT
+  printf '%s\n' "$rc" > "$STATUS_FILE"
+  if [[ "$rc" -eq 0 ]]; then
+    set_title "Gates passed $(date '+%H:%M:%S')"
+  else
+    set_title "Gates failed($rc) $(date '+%H:%M:%S')"
+  fi
+  tmux wait-for -S "$EVENT"
+  exit "$rc"
+}
+trap finish EXIT
+rm -f "$STATUS_FILE"
+set_title "Gates since $(date '+%H:%M:%S')"
+
+prefix() { while IFS= read -r line; do printf '[%s] %s\n' "$1" "$line"; done; }
+status_of() { head -n 1 "$1" 2>/dev/null | tr -d '[:space:]'; }
+
+log ">>> RuboCop (alone, it autocorrects)"
+"$T/run-rubocop" "$T/rubocop-command.txt" "$T/rubocop-result.txt" "$T/rubocop-status.txt" \
+  "squad-$RUN_ID-rubocop" "$T/title.txt" 2>&1 | prefix rubocop || true
+
+log ">>> Brakeman and the extra gate, in parallel"
+( "$T/run-brakeman" "$T/brakeman-command.txt" "$T/brakeman-result.txt" "$T/brakeman-status.txt" \
+    "squad-$RUN_ID-brakeman" "$T/title.txt" 2>&1 | prefix brakeman ) &
+P_BRAKEMAN=$!
+( "$T/run-extra-gate" "$T/extra-gate-command.txt" "$T/extra-gate-result.txt" "$T/extra-gate-status.txt" \
+    "squad-$RUN_ID-extra-gate" "$T/title.txt" 2>&1 | prefix extra-gate ) &
+P_EXTRA=$!
+wait "$P_BRAKEMAN" || true
+wait "$P_EXTRA" || true
+
+RC=0
+for gate in rubocop brakeman extra-gate; do
+  st="$(status_of "$T/$gate-status.txt")"
+  if [[ "$st" != "0" && "$RC" -eq 0 ]]; then
+    RC="${st:-1}"
+    [[ "$RC" =~ ^[0-9]+$ ]] || RC=1
+  fi
+done
+{
+  printf 'Gates run at %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+  for gate in rubocop brakeman extra-gate; do
+    printf '%s: %s\n' "$gate" "$(status_of "$T/$gate-status.txt")"
+  done
+  printf 'aggregate: %s\n' "$RC"
+} | tee "$T/gates-result.txt" | prefix gates
+log ">>> all gates finished with status $RC"
+exit "$RC"
+HELPER
+  } > "$SQUAD_DIR/run-gates"
+  chmod +x "$SQUAD_DIR/run-gates"
+
+  # --- run-reviews (runs in the Advisor pane) -----------------------------------
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    printf 'RUN_ID=%q\n' "$RUN_ID"
+    cat <<'HELPER'
+# The selected review lenses, in parallel, each as its own run-review process
+# with its own task file, result file and status file. Independence is a
+# property of the TASK TEXT, which the Manager writes before this starts; two
+# processes that never share a file are at least as independent as two that run
+# one after the other in the same pane.
+WHICH="$1"
+STATUS_FILE="$2"
+EVENT="$3"
+T="$SQUAD_DIR"
+
+log() { printf '[%s] reviews: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+set_title() {
+  if [[ -n "${TMUX_PANE:-}" ]]; then
+    tmux select-pane -t "$TMUX_PANE" -T "Advisor: $1"
+  else
+    tmux select-pane -T "Advisor: $1"
+  fi
+}
+finish() {
+  rc=$?
+  trap - EXIT
+  printf '%s\n' "$rc" > "$STATUS_FILE"
+  if [[ "$rc" -eq 0 ]]; then
+    set_title "reviews done $(date '+%H:%M:%S')"
+  else
+    set_title "reviews failed($rc) $(date '+%H:%M:%S')"
+  fi
+  tmux wait-for -S "$EVENT"
+  exit "$rc"
+}
+trap finish EXIT
+rm -f "$STATUS_FILE"
+set_title "reviews ($WHICH) since $(date '+%H:%M:%S')"
+
+prefix() { while IFS= read -r line; do printf '[%s] %s\n' "$1" "$line"; done; }
+
+LENSES=()
+case "$WHICH" in
+  both) LENSES=(correctness security) ;;
+  correctness|security) LENSES=("$WHICH") ;;
+  *) log "ERROR: unknown lens selection: $WHICH"; exit 2 ;;
+esac
+
+PIDS=()
+for lens in "${LENSES[@]}"; do
+  log ">>> $lens lens starting"
+  ( "$T/run-review" "$T/review-$lens-task.txt" "$T/review-$lens-result.txt" "$T/review-$lens-status.txt" \
+      "squad-$RUN_ID-review-$lens" "$T/review-schema.json" "$T/title.txt" "$lens" 2>&1 | prefix "$lens" ) &
+  PIDS+=($!)
+done
+for pid in "${PIDS[@]}"; do
+  wait "$pid" || true
+done
+
+RC=0
+for lens in "${LENSES[@]}"; do
+  st="$(head -n 1 "$T/review-$lens-status.txt" 2>/dev/null | tr -d '[:space:]')"
+  log "$lens lens status: ${st:-missing}"
+  if [[ "$st" != "0" && "$RC" -eq 0 ]]; then
+    RC="${st:-1}"
+    [[ "$RC" =~ ^[0-9]+$ ]] || RC=1
+  fi
+done
+log ">>> all selected lenses finished with status $RC"
+exit "$RC"
+HELPER
+  } > "$SQUAD_DIR/run-reviews"
+  chmod +x "$SQUAD_DIR/run-reviews"
+
+  # --- stop-guard (Claude Code Stop hook) ----------------------------------------
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -uo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    printf 'RUN_ID=%q\n' "$RUN_ID"
+    printf 'PARENT_DIR=%q\n' "$parent_dir"
+    cat <<'HELPER'
+# Decides whether the Manager may end its turn. Runs as the Stop hook of the
+# Manager's claude session (see manager-settings.json), reads the hook's JSON on
+# stdin, and answers {"decision":"block","reason":...} to send the Manager
+# back to work, or nothing to let the turn end.
+#
+# A turn may end when control has been handed over - to PO, through
+# `await-po mark` or `await-po done` - or when a hard limit of reminders has
+# been reached. It may NOT end while a step is in flight, while a child squad
+# is waiting for an answer, or silently: a Manager that just stops is the
+# four-hour stall this whole file exists to prevent.
+T="$SQUAD_DIR"
+MAX_REMINDERS=3
+INPUT="$(cat)"
+LAST_MESSAGE="$(printf '%s' "$INPUT" | jq -r '.last_assistant_message // ""' 2>/dev/null || true)"
+
+note() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$T/stop-guard.log"; }
+# The marker files are written by await-po with printf %q, so sourcing them in
+# a subshell is both safe and the only correct way to undo that quoting.
+env_value() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 0
+  ( set +u; . "$file" 2>/dev/null; printf '%s' "${!key:-}" )
+}
+block() {
+  note "BLOCK: $1"
+  jq -n --arg reason "$1" '{decision: "block", reason: $reason}'
+  exit 0
+}
+allow() {
+  note "allow: $1"
+  exit 0
+}
+
+# 1. A step was launched and nothing is waiting for it.
+if [[ -s "$T/step-inflight" ]]; then
+  STEP="$(head -n 1 "$T/step-inflight")"
+  block "A step is IN FLIGHT: '$STEP' was launched and nothing is waiting for it. Run '$T/run-step wait ${STEP%% *}' now, then continue the workflow from its result. A turn must not end while a step is in flight."
+fi
+
+# 2. A child squad is waiting for this (parent) Manager, and PO is not the one
+#    being waited on.
+if [[ ! -e "$T/awaiting-po.env" ]] && compgen -G "$T/children/*.pending" >/dev/null 2>&1; then
+  PENDING=""
+  for f in "$T"/children/*.pending; do
+    id="$(basename "$f" .pending)"
+    PENDING="$PENDING $id ($(env_value "$f" KIND): $(env_value "$f" REASON))"
+  done
+  block "Child squad(s) are waiting for you:$PENDING. For each, read '$T/children/<run-id>.last-report.md' and answer with '$T/tell-child <run-id> <your reply>'. If you need PO's decision first, ask PO and run '$T/await-po mark <reason>' instead."
+fi
+
+# 3. Control was handed over. Record the report, tell the parent if there is
+#    one, and let the turn end.
+if [[ -e "$T/awaiting-po.env" || -e "$T/run-done.env" ]]; then
+  printf '%s\n' "$LAST_MESSAGE" > "$T/last-report.md"
+  if [[ -n "$PARENT_DIR" && -d "$PARENT_DIR" ]]; then
+    mkdir -p "$PARENT_DIR/children"
+    cp "$T/last-report.md" "$PARENT_DIR/children/$RUN_ID.last-report.md" 2>/dev/null || true
+    if [[ -e "$T/run-done.env" ]]; then
+      KIND=done; REASON="$(env_value "$T/run-done.env" RUN_DONE_REASON)"
+    else
+      KIND=awaiting; REASON="$(env_value "$T/awaiting-po.env" AWAITING_PO_REASON)"
+    fi
+    TMP="$PARENT_DIR/children/$RUN_ID.pending.tmp.$$"
+    {
+      printf 'KIND=%q\n' "$KIND"
+      printf 'REASON=%q\n' "$REASON"
+      printf 'AT=%q\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+      printf 'REPORT=%q\n' "$PARENT_DIR/children/$RUN_ID.last-report.md"
+    } > "$TMP" && mv -f "$TMP" "$PARENT_DIR/children/$RUN_ID.pending"
+  fi
+  rm -f "$T/stop-guard.count"
+  allow "handed over ($([[ -e "$T/run-done.env" ]] && printf done || printf awaiting-po))"
+fi
+
+# 4. A silent stop. Remind, up to a limit - a guard that could never be
+#    satisfied would be worse than the stall it prevents.
+COUNT="$(head -n 1 "$T/stop-guard.count" 2>/dev/null | tr -d '[:space:]')"
+[[ "$COUNT" =~ ^[0-9]+$ ]] || COUNT=0
+if (( COUNT >= MAX_REMINDERS )); then
+  rm -f "$T/stop-guard.count"
+  allow "silent stop allowed after $MAX_REMINDERS reminders"
+fi
+printf '%s\n' "$((COUNT + 1))" > "$T/stop-guard.count"
+block "You are ending your turn without handing control to anyone - that is how a squad stalls for hours. Do exactly one of these now: (a) still working: run the next step (run-step ...) and continue; (b) waiting for PO (a question, an approval, a decision): run '$T/await-po mark <short reason>' and then stop; (c) finished and reported to PO: run '$T/await-po done <one-line summary>' and then stop. Reminder $((COUNT + 1)) of $MAX_REMINDERS."
+HELPER
+  } > "$SQUAD_DIR/stop-guard"
+  chmod +x "$SQUAD_DIR/stop-guard"
+
+  # --- on-po-message (Claude Code UserPromptSubmit hook) ----------------------
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -uo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    cat <<'HELPER'
+# PO (or a parent, or the Cockpit) has spoken. The badge comes down, the
+# "done" marker is retired because a new message is new work, and the
+# stop-guard reminder counter starts over. Silent and side-effect only: no
+# stdout, exit 0, so the prompt reaches the Manager unchanged.
+cat >/dev/null
+"$SQUAD_DIR/await-po" clear >/dev/null 2>&1 || true
+rm -f "$SQUAD_DIR/run-done.env" "$SQUAD_DIR/stop-guard.count"
+exit 0
+HELPER
+  } > "$SQUAD_DIR/on-po-message"
+  chmod +x "$SQUAD_DIR/on-po-message"
+
+  # --- manager-settings.json ----------------------------------------------------
+  # Passed to claude with --settings, so the hooks bind to THIS session only and
+  # nothing is written into ~/.claude or the repository.
+  jq -n \
+    --arg stop "$(printf '%q' "$SQUAD_DIR/stop-guard")" \
+    --arg prompt "$(printf '%q' "$SQUAD_DIR/on-po-message")" '
+    {
+      hooks: {
+        Stop: [ { hooks: [ { type: "command", command: $stop, timeout: 20 } ] } ],
+        UserPromptSubmit: [ { hooks: [ { type: "command", command: $prompt, timeout: 20 } ] } ]
+      }
+    }' > "$SQUAD_DIR/manager-settings.json"
+
+  # --- Parent mode: launch-child / wait-child / tell-child ----------------------
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    printf 'RUN_ID=%q\n' "$RUN_ID"
+    printf 'REPO_ROOT=%q\n' "$REPO_ROOT"
+    printf 'SQUAD_RUN_ROOT=%q\n' "$SQUAD_RUN_ROOT"
+    printf 'SQUAD_BIN=%q\n' "$SQUAD_SCRIPT_PATH"
+    printf 'LAUNCH_PATH=%q\n' "$PATH"
+    cat <<'HELPER'
+# Start a child squad in a new tmux window and print its run id.
+#
+#   launch-child <window-name> <task text...>
+#
+# The child forks from the ORIGINAL repository's HEAD, exactly as a hand-typed
+# `squad` would, and is told who its parent is through SQUAD_PARENT_RUN_ID. From
+# then on, every time the child hands control over (await-po mark or done), its
+# full report lands in $SQUAD_DIR/children/<run-id>.last-report.md and a
+# .pending file appears beside it; wait-child waits for that, tell-child answers.
+[[ $# -ge 2 ]] || { printf 'Usage: launch-child <window-name> <task text...>\n' >&2; exit 2; }
+NAME="$1"; shift
+TASK="$*"
+mkdir -p "$SQUAD_DIR/children"
+N=1
+while [[ -e "$SQUAD_DIR/children/launch-$N.sh" ]]; do N=$((N + 1)); done
+LAUNCHER="$SQUAD_DIR/children/launch-$N.sh"
+TASK_FILE="$SQUAD_DIR/children/task-$N.txt"
+printf '%s' "$TASK" > "$TASK_FILE"
+{
+  printf '#!/bin/bash\n'
+  printf 'export PATH=%q\n' "$LAUNCH_PATH"
+  printf 'export SQUAD_PARENT_RUN_ID=%q\n' "$RUN_ID"
+  printf 'cd %q\n' "$REPO_ROOT"
+  printf '%q "$(cat %q)"\n' "$SQUAD_BIN" "$TASK_FILE"
+  printf 'echo "=== squad exited: $? ==="\n'
+  printf 'exec "${SHELL:-/bin/bash}" -l\n'
+} > "$LAUNCHER"
+chmod +x "$LAUNCHER"
+
+BEFORE="$(ls -1 "$SQUAD_RUN_ROOT" 2>/dev/null || true)"
+WINDOW="$(tmux new-window -d -c "$REPO_ROOT" -n "$NAME" -P -F '#{window_id}' "$LAUNCHER")"
+printf '[%s] child window %s started (%s)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$WINDOW" "$LAUNCHER"
+
+CHILD=""
+for _ in $(seq 1 90); do
+  for d in "$SQUAD_RUN_ROOT"/*/; do
+    id="$(basename "$d")"
+    grep -qx -- "$id" <<< "$BEFORE" && continue
+    if grep -q "^PARENT_RUN_ID=$RUN_ID\$" "$d/state.env" 2>/dev/null; then
+      CHILD="$id"; break 2
+    fi
+  done
+  sleep 1
+done
+if [[ -z "$CHILD" ]]; then
+  printf 'Error: the child squad did not register within 90 seconds; look at window %s.\n' "$WINDOW" >&2
+  exit 1
+fi
+printf 'NAME=%s\nWINDOW=%s\nLAUNCHED_AT=%s\n' "$NAME" "$WINDOW" "$(date '+%Y-%m-%d %H:%M:%S')" \
+  > "$SQUAD_DIR/children/$CHILD.launched"
+printf 'child run id: %s (window %s, name %s)\n' "$CHILD" "$WINDOW" "$NAME"
+printf 'wait for it with:   %s/wait-child %s\n' "$SQUAD_DIR" "$CHILD"
+printf 'answer it with:     %s/tell-child %s <reply>\n' "$SQUAD_DIR" "$CHILD"
+HELPER
+  } > "$SQUAD_DIR/launch-child"
+  chmod +x "$SQUAD_DIR/launch-child"
+
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    printf 'SQUAD_RUN_ROOT=%q\n' "$SQUAD_RUN_ROOT"
+    printf 'WAIT_TIMEOUT_SECONDS=%q\n' "$WAIT_TIMEOUT_SECONDS"
+    cat <<'HELPER'
+# Block until a child squad hands control over, then print what it said.
+#
+#   wait-child <child-run-id> [timeout-seconds]
+#
+# Returns when the child's .pending file exists (it asked something, or it
+# finished), when the child's run is closed, or at the timeout. Same spawn-free
+# tick as run-wait. Exit status: 0 pending/done, 3 child closed, 124 timeout.
+[[ $# -ge 1 ]] || { printf 'Usage: wait-child <child-run-id> [timeout-seconds]\n' >&2; exit 2; }
+CHILD="$1"
+TIMEOUT="${2:-$WAIT_TIMEOUT_SECONDS}"
+PENDING="$SQUAD_DIR/children/$CHILD.pending"
+CHILD_STATE="$SQUAD_RUN_ROOT/$CHILD/state.env"
+[[ -f "$CHILD_STATE" ]] || { printf 'Error: unknown squad run: %s\n' "$CHILD" >&2; exit 2; }
+
+TICK_FD=
+fifo="$(mktemp -u "${TMPDIR:-/tmp}/squad-tick.XXXXXX")"
+if mkfifo "$fifo" 2>/dev/null && exec 8<>"$fifo" 2>/dev/null; then
+  rm -f "$fifo"; TICK_FD=8
+fi
+tick() {
+  if [[ -n "$TICK_FD" ]]; then read -r -t 2 -u "$TICK_FD" _ 2>/dev/null || true; else sleep 2; fi
+}
+show() {
+  printf '\n=== child %s: %s ===\n' "$CHILD" "$( ( set +u; . "$PENDING" 2>/dev/null; printf '%s' "${KIND:-}" ) )"
+  cat "$PENDING"
+  printf -- '--- last report ---\n'
+  cat "$SQUAD_DIR/children/$CHILD.last-report.md" 2>/dev/null || printf '(no report captured)\n'
+  printf '\nAnswer with: %s/tell-child %s <reply>\n' "$SQUAD_DIR" "$CHILD"
+}
+elapsed=0
+printf '[%s] waiting for child %s (timeout %ss)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$CHILD" "$TIMEOUT"
+while :; do
+  if [[ -s "$PENDING" ]]; then show; exit 0; fi
+  if grep -q '^RUN_STATUS=closed' "$CHILD_STATE" 2>/dev/null; then
+    printf 'child %s is CLOSED (squad close was run on it) and left no pending question.\n' "$CHILD"
+    exit 3
+  fi
+  if (( elapsed >= TIMEOUT )); then
+    printf 'wait-child timed out after %s seconds; child %s is still working.\n' "$TIMEOUT" "$CHILD"
+    exit 124
+  fi
+  tick; elapsed=$((elapsed + 2))
+done
+HELPER
+  } > "$SQUAD_DIR/wait-child"
+  chmod +x "$SQUAD_DIR/wait-child"
+
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'SQUAD_DIR=%q\n' "$SQUAD_DIR"
+    printf 'RUN_ID=%q\n' "$RUN_ID"
+    printf 'SQUAD_RUN_ROOT=%q\n' "$SQUAD_RUN_ROOT"
+    cat <<'HELPER'
+# Deliver a message to a child squad's Manager, as PO would by typing.
+#
+#   tell-child <child-run-id> <message...>
+#   tell-child <child-run-id> < message.txt
+#
+# The child's Manager pane is resolved by ROLE through the child's own
+# squad-pane helper, never from a remembered pane id. The text goes in as a
+# bracketed paste followed by Enter, so a multi-line reply arrives whole.
+[[ $# -ge 1 ]] || { printf 'Usage: tell-child <child-run-id> <message...>\n' >&2; exit 2; }
+CHILD="$1"; shift
+if [[ $# -gt 0 ]]; then MESSAGE="$*"; else MESSAGE="$(cat)"; fi
+[[ -n "$MESSAGE" ]] || { printf 'Error: empty message.\n' >&2; exit 2; }
+CHILD_DIR="$SQUAD_RUN_ROOT/$CHILD"
+[[ -x "$CHILD_DIR/squad-pane" ]] || { printf 'Error: unknown squad run: %s\n' "$CHILD" >&2; exit 2; }
+PANE="$("$CHILD_DIR/squad-pane" manager)" || {
+  printf 'Error: the Manager pane of child %s cannot be resolved; it may need a resume.\n' "$CHILD" >&2
+  exit 1
+}
+BUF="squad-$RUN_ID-tell-$$"
+printf '%s' "$MESSAGE" | tmux load-buffer -b "$BUF" -
+tmux paste-buffer -p -d -b "$BUF" -t "$PANE"
+sleep 0.5
+tmux send-keys -t "$PANE" Enter
+rm -f "$SQUAD_DIR/children/$CHILD.pending"
+printf '[%s] delivered %s characters to child %s (pane %s)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${#MESSAGE}" "$CHILD" "$PANE"
+HELPER
+  } > "$SQUAD_DIR/tell-child"
+  chmod +x "$SQUAD_DIR/tell-child"
 }
 
 # --- Manager system prompt ----------------------------------------------------
@@ -3847,52 +4614,62 @@ likewise takes a role, not a pane ID.
   or feature area, and the concrete change. Avoid vague titles such as
   "CSV import", "API fix", or "bug fix". For example:
   "EAR-123 | 車両マスタCSVインポートの重複検証追加".
-- NEVER run codex or claude commands directly. ALL work MUST go through the
-  send-to helper so that it lands in the agent panes.
+- NEVER run codex or claude commands directly. ALL agent work MUST go through
+  run-step so that it lands in the agent panes.
 - NEVER skip the Advisor planning step.
 - ALWAYS follow the full workflow in order.
 - The PO must be able to see agent work in the tmux panes.
-- Use the run-wait helper to wait for completion. NEVER poll with capture-pane.
+- Every agent step goes through run-step, which launches the step AND waits for
+  it in ONE call and prints the result. NEVER launch a step and end your turn:
+  a launched step that nobody waits for is how this squad used to sit idle for
+  hours. NEVER poll with capture-pane or sleep. The low-level send-to and
+  run-wait helpers still exist, but run-step is the way to use them.
+- run-step blocks for as long as the agent works - that is the point. Do not
+  pass a timeout to the Bash tool for it and do not run it in the background.
+  If a run-step call is ever cut short, run '$SQUAD_DIR/run-step wait <step>'
+  to pick the result up; the step is still recorded in $SQUAD_DIR/step-inflight.
 - NEVER run tmux kill-server, with or without -L or TMUX_TMPDIR. Do not ask
   Coder or Advisor to run it either. If a temporary tmux server is created for
   testing, leave it running and report the cleanup command to PO instead of
   executing it.
 - NEVER run tmux kill-session, kill-window, or kill-pane unless PO explicitly
   requests that exact tmux operation. This includes test cleanup commands.
-- At the VERY START of every turn, before anything else, run:
-  '$SQUAD_DIR/await-po' clear
-  It is free when nothing is marked. This is what takes the waiting badge down
-  once PO has answered, including when they answered directly in the tmux pane,
-  so it must run whether or not you think you were waiting.
+- You do not need to clear the waiting badge yourself: a hook on this session
+  runs '$SQUAD_DIR/await-po' clear the moment PO sends a message, and resets the
+  turn guard with it.
 - BEFORE asking PO a question, or pausing for PO approval of anything, run:
   '$SQUAD_DIR/await-po' mark '<short reason>'
   Run it BEFORE you write the question, not after: once you have asked, you stop
   and PO may not look at this window for hours. PO is often not watching this
   window - sometimes not even this machine - and the marker is the only thing
   that tells them you are blocked.
-- After each Coder run, ALWAYS run the RuboCop helper and require exit status 0.
-  The helper runs RuboCop autocorrect and verification only on changed
-  Rails/Ruby files, never the full repo.
-- After RuboCop and BEFORE the review lenses, ALWAYS run the Brakeman helper and
-  require exit status 0. It scans the WHOLE application, not the changed files,
-  because Brakeman is a dataflow scanner and a warning often surfaces in code
-  this change never touched. It skips with status 0 when the project has no
-  Brakeman, so a non-zero status always means a real finding or a real failure.
+- When the work is finished and you have written the final report, run:
+  '$SQUAD_DIR/await-po' done '<one-line summary>'
+  It notifies PO on the desktop and badges the window. A finished squad that
+  says nothing is one PO has to come and ask "is it done yet?".
+- After each Coder run and BEFORE the review lenses, ALWAYS run
+  '$SQUAD_DIR/run-step gates' and require status 0. It runs the three gates:
+  RuboCop (autocorrect and verification on the changed Rails/Ruby files only),
+  then Brakeman and the extra gate side by side. Brakeman scans the WHOLE
+  application, because it is a dataflow scanner and a warning often surfaces in
+  code this change never touched. The extra gate is ONE project-defined command
+  over the whole repository; outside a Ruby project it is usually the ONLY gate
+  that runs at all. Each gate skips with status 0 when the project has no such
+  tool, so a non-zero status always means a real finding or a real failure.
 - Brakeman is a GATE, not a third review lens. Never pass its files to
   merge-reviews and never treat it as a review verdict.
-- After Brakeman and BEFORE the review lenses, ALWAYS run the extra gate helper
-  and require exit status 0. It runs ONE project-defined command over the whole
-  repository. RuboCop and Brakeman are Ruby tools and skip everywhere else, so
-  outside a Ruby project this is usually the ONLY gate that runs at all. It
-  skips with status 0 when the project configures no such command.
 - The extra gate is a GATE too, never a review lens: never pass its output to
   merge-reviews. Never work around a failure by narrowing the command or by
   running a part of it; fix the code, or ask PO.
+- The gates are run ONCE per round, by you. Do NOT ask the Coder to run the
+  whole gate command itself: measured over the retained runs a Coder ran 44 to
+  74 test and lint commands per run on top of yours. Ask it for the targeted
+  tests of the code it touched plus the project's typecheck, nothing wider.
 - The Coder MUST run relevant automated tests for the task. If tests cannot run,
   report the exact blocker to PO and do not claim completion.
 - RuboCop success is required independently of the Coder's report.
-- The review is TWO INDEPENDENT LENSES: correctness first, then security. They
-  must stay independent. NEVER include, quote, summarize, or point at the
+- The review is TWO INDEPENDENT LENSES, correctness and security, run side by
+  side from two separate task files. They must stay independent. NEVER include, quote, summarize, or point at the
   correctness result in the security task text, and never the other way round.
   A lens that is told what the other already found stops looking for what the
   other missed, which is the entire reason there are two of them.
@@ -3937,9 +4714,25 @@ likewise takes a role, not a pane ID.
 - NEVER create additional git worktrees, including Claude Code default locations
   such as .claude/worktree or .claude/worktrees. Use only the isolated squad
   worktree: $WORKDIR.
-- Every Coder task file MUST restate the writing conventions below - the initial
-  task and every fix task alike. Fix rounds are where they break: a Coder fixing
-  [SEC-001] tends to write that ID into the code it touches.
+- The Coder's own system prompt already carries the writing conventions below,
+  so a task file does not restate them. What a fix task MUST say is that a
+  finding's checklist ID (such as [SEC-001]) belongs in the task file only and
+  must not appear in the code: fix rounds are where that breaks.
+
+## Ending a turn
+
+A hook on this session (stop-guard) decides whether a turn may end. It lets a
+turn end only when control has been handed over, and sends you back otherwise.
+The three legitimate ways to end a turn:
+
+- You are waiting for PO: run '$SQUAD_DIR/await-po' mark '<reason>', ask, stop.
+- The work is finished and reported: run '$SQUAD_DIR/await-po' done '<summary>'.
+- You are a parent squad and have answered every waiting child (see Parent mode).
+
+Anything else - a progress note to PO while the Coder works, "I will check
+back later", a launch without its wait - is not an end of turn. Run the next
+step instead. Writing to PO mid-flow is fine, but then continue in the same
+turn.
 
 ## Writing conventions
 
@@ -3959,12 +4752,13 @@ repository - comments, commit messages, pull-request descriptions.
 
 ## Status handling
 
-Each helper writes an exit code to its status file before signaling completion.
-After every run-wait command, read the status file. If it is not 0, read
-the corresponding result file if present, report the failure to PO, and decide
-whether the Coder can fix it. Never wait indefinitely after a helper failure.
-run-wait writes status 125 when the role no longer resolves to a live pane, and
-applies a $WAIT_TIMEOUT_SECONDS second timeout as a final fallback.
+run-step prints the step's status and its result when it returns, and exits
+with the step's own status. Status 0 is a pass. For a non-zero status, read
+what it printed (a failing gate prints its last 80 lines; the full logs are in
+the result files), report the failure to PO if it is not something the Coder
+can fix, and decide the next step. Never wait indefinitely after a helper
+failure. Status 125 means the role no longer resolves to a live pane (the squad
+needs a resume); 124 means the $WAIT_TIMEOUT_SECONDS second fallback timeout.
 
 ## Result files
 
@@ -4000,6 +4794,16 @@ applies a $WAIT_TIMEOUT_SECONDS second timeout as a final fallback.
   merge-reviews. It exists for the squad GUI, which reads this file and
   $SQUAD_DIR/review-status.txt and cannot be changed from here. Never write it
   by hand, and never base a decision on it alone.
+- $SQUAD_DIR/gates-status.txt, gates-result.txt - the aggregate of the three
+  gates from the last run-step gates, with the per-gate files beside them.
+- $SQUAD_DIR/reviews-status.txt   - the aggregate status of the last run-step
+  reviews. The lens result files above remain the inputs to merge-reviews.
+- $SQUAD_DIR/step-inflight        - the step currently launched and not yet
+  collected. Written and removed by run-step; never by hand.
+- $SQUAD_DIR/last-report.md       - your last message before a hand-over, saved
+  by the turn guard. A parent squad reads it.
+- $SQUAD_DIR/children/            - parent mode only: one <run-id>.pending and
+  <run-id>.last-report.md per child that is waiting for you.
 
 EITHER lens may return must_fix, and they see different things: a pass from the
 correctness lens says nothing about the security lens. When you ask Coder to
@@ -4067,20 +4871,20 @@ Write an English request to $SQUAD_DIR/advisor-task.txt. Ask Advisor to inspect
 the repository, produce a scoped implementation plan, define acceptance
 criteria, identify relevant tests, and call out risks. Then run:
 
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/advisor-status.txt' advisor '$SQUAD_DIR/run-advisor $SQUAD_DIR/advisor-task.txt $SQUAD_DIR/advisor-result.txt $SQUAD_DIR/advisor-status.txt $plan_event $SQUAD_DIR/plan-schema.json $SQUAD_DIR/title.txt'
-  '$SQUAD_DIR/run-wait' '$plan_event' '$SQUAD_DIR/advisor-status.txt' advisor '$WAIT_TIMEOUT_SECONDS' 'Advisor planning'
-  cat '$SQUAD_DIR/advisor-status.txt'
-  cat '$SQUAD_DIR/advisor-result.txt'
+  '$SQUAD_DIR/run-step' advisor
+
+It returns when the plan is written and prints it.
 
 ### Ask Coder to implement
 
 Write an English request to $SQUAD_DIR/coder-task.txt. Include the approved plan
 and acceptance criteria. Require Coder to inspect project rules, implement the
-change, run relevant automated tests, run RuboCop and Brakeman and the project's
-own gate command when it has one (see $SQUAD_DIR/extra-gate-command.txt), and
-return the structured verification report. Its rubocop_status and
-brakeman_status fields are self-reports: the authoritative results are the
-helper runs you do yourself in the steps below. For broad or uncertain changes, require Coder to use
+change, run the automated tests that cover the code it touched plus the
+project's typecheck, and return the structured verification report. Tell it NOT
+to run the whole gate command (RuboCop, Brakeman, $SQUAD_DIR/extra-gate-command.txt):
+you run those once, in the next step, and that run is the authoritative one.
+Its rubocop_status and brakeman_status fields are self-reports and may say
+"blocked" when it did not run them. For broad or uncertain changes, require Coder to use
 built-in Explore subagents to investigate independent areas in parallel before
 editing. Keep all file writes in the main Coder session, and skip subagents for
 narrow changes. Explicitly prohibit commit, push, force-push, merge, rebase, and
@@ -4088,63 +4892,39 @@ pull-request creation unless PO requested that specific Git operation. Explicitl
 prohibit creating any additional git worktree, including .claude/worktree or
 .claude/worktrees. Explicitly prohibit tmux kill-server, tmux kill-session,
 tmux kill-window, and tmux kill-pane; tell Coder to leave any temporary tmux
-test server running and report the cleanup command instead. State the writing
-conventions above in the task file. Then run:
+test server running and report the cleanup command instead. Then run:
 
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/coder-status.txt' coder '$SQUAD_DIR/run-coder $SQUAD_DIR/coder-task.txt $SQUAD_DIR/coder-result.txt $SQUAD_DIR/coder-status.txt $coder_event $CODER_SESSION_ID $SQUAD_DIR/coder-schema.json initial $SQUAD_DIR/title.txt'
-  '$SQUAD_DIR/run-wait' '$coder_event' '$SQUAD_DIR/coder-status.txt' coder '$WAIT_TIMEOUT_SECONDS' 'Coder'
-  cat '$SQUAD_DIR/coder-status.txt'
-  cat '$SQUAD_DIR/coder-result.txt'
+  '$SQUAD_DIR/run-step' coder initial
 
-### Run mandatory RuboCop verification
+It returns when the Coder is done and prints its verification report.
 
-Always run this after Coder implementation and after each fix:
+### Run the gates (mandatory, once per round)
 
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/rubocop-status.txt' coder '$SQUAD_DIR/run-rubocop $SQUAD_DIR/rubocop-command.txt $SQUAD_DIR/rubocop-result.txt $SQUAD_DIR/rubocop-status.txt $rubocop_event $SQUAD_DIR/title.txt'
-  '$SQUAD_DIR/run-wait' '$rubocop_event' '$SQUAD_DIR/rubocop-status.txt' coder '$WAIT_TIMEOUT_SECONDS' 'RuboCop'
-  cat '$SQUAD_DIR/rubocop-status.txt'
-  cat '$SQUAD_DIR/rubocop-result.txt'
+Always run this after the Coder, before the review lenses, and again after
+every fix:
 
-RuboCop status must be 0. The helper first runs rubocop -a --cache true on the
-changed Rails/Ruby files, then runs verification on the same files. If there are
-no changed Rails/Ruby files, or the project is not a Ruby project (no RuboCop
-command configured), the helper records that and returns 0. The configured
-command uses --fail-level W, so warnings also fail verification.
+  '$SQUAD_DIR/run-step' gates
 
-### Run mandatory Brakeman verification
+One call runs all three gates and returns when they are done: RuboCop first and
+alone (it autocorrects, so nothing may read the tree while it rewrites), then
+Brakeman and the extra gate side by side. Status 0 means every gate passed or
+was skipped because the project has no such tool. For a failing gate it prints
+the last 80 lines of that gate's log; the full logs are
+$SQUAD_DIR/rubocop-result.txt, $SQUAD_DIR/brakeman-result.txt and
+$SQUAD_DIR/extra-gate-result.txt. Do not cat a passing gate's log: one such log
+was 400KB of green test output.
 
-Always run this after RuboCop and BEFORE the review lenses, and again after each
-fix:
+What each gate is:
 
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/brakeman-status.txt' coder '$SQUAD_DIR/run-brakeman $SQUAD_DIR/brakeman-command.txt $SQUAD_DIR/brakeman-result.txt $SQUAD_DIR/brakeman-status.txt $brakeman_event $SQUAD_DIR/title.txt'
-  '$SQUAD_DIR/run-wait' '$brakeman_event' '$SQUAD_DIR/brakeman-status.txt' coder '$WAIT_TIMEOUT_SECONDS' 'Brakeman'
-  cat '$SQUAD_DIR/brakeman-status.txt'
-  cat '$SQUAD_DIR/brakeman-result.txt'
-
-Brakeman status must be 0. The scan covers the WHOLE application and requires
-ZERO warnings; a project's curated config/brakeman.ignore is what carries any
-accepted pre-existing warnings. The helper returns 0 when the project is not a
-Ruby project, has no Brakeman installed, or contains no Rails application, so a
-non-zero status is always a real finding or a real failure - never a missing
-tool. Never work around a failure by narrowing the scan; either fix the warning
-or ask PO about the ignore file.
-
-### Run the mandatory extra gate
-
-Always run this after Brakeman and BEFORE the review lenses, and again after
-each fix:
-
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/extra-gate-status.txt' coder '$SQUAD_DIR/run-extra-gate $SQUAD_DIR/extra-gate-command.txt $SQUAD_DIR/extra-gate-result.txt $SQUAD_DIR/extra-gate-status.txt $extra_gate_event $SQUAD_DIR/title.txt'
-  '$SQUAD_DIR/run-wait' '$extra_gate_event' '$SQUAD_DIR/extra-gate-status.txt' coder '$WAIT_TIMEOUT_SECONDS' 'Extra gate'
-  cat '$SQUAD_DIR/extra-gate-status.txt'
-  cat '$SQUAD_DIR/extra-gate-result.txt'
-
-Extra gate status must be 0. It is ONE command the project defines - typically
-lint, typecheck, its own security checks and tests bundled together - run over
-the WHOLE repository. The helper returns 0 when the project configures no such
-command, so a non-zero status is always a real failure. The command is the
-project's, not yours: never edit it, never run only part of it, and never
-narrow it to the changed files to get past a failure.
+- RuboCop runs rubocop -a --cache true on the changed Rails/Ruby files, then
+  verification on the same files with --fail-level W, so warnings fail it.
+- Brakeman scans the WHOLE application and requires ZERO warnings; the project's
+  curated config/brakeman.ignore carries any accepted pre-existing warnings.
+  Never narrow the scan; fix the warning or ask PO about the ignore file.
+- The extra gate is ONE command the project defines, run over the WHOLE
+  repository - typically lint, typecheck and tests bundled together. The command
+  is the project's, not yours: never edit it, never run only part of it, never
+  narrow it to the changed files to get past a failure.
 
 ### The output contract (put it FIRST in every review task file)
 
@@ -4215,6 +4995,15 @@ decide the scope yourself.
                      delta could not be established.
   review_mode=delta  Review the contents of delta_file: what changed since the
                      state the previous round reviewed.
+
+A pass reached in a DELTA round is PROVISIONAL. When merge-reviews says pass
+and review-scope.txt says review_mode=delta, do not finish: run one more review
+round. classify-diff sees the delta pass and makes that round a FULL round
+(confirmation_round=yes in the scope file), both lenses over the whole change.
+A pass at FULL scope is the only final pass. If the confirmation round finds
+must_fix, that is an ordinary fix round. Measured: seven delta rounds in a row
+converged on the one file the last fix touched, and the PR reviewer then found
+six defects in the parts no delta round had looked at again.
 
 In a delta round the review task must ALSO carry, for every lens:
 
@@ -4311,12 +5100,8 @@ changed_files_file. Never name checklist.security.md or checklist.merged.md
 here, and never the security lens's findings.
 
 Open this task file with the output contract above; the contract stays FIRST in
-the file, ahead of the files-to-read section and everything else. Then run:
-
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/review-correctness-status.txt' advisor '$SQUAD_DIR/run-review $SQUAD_DIR/review-correctness-task.txt $SQUAD_DIR/review-correctness-result.txt $SQUAD_DIR/review-correctness-status.txt $review_correctness_event $SQUAD_DIR/review-schema.json $SQUAD_DIR/title.txt correctness'
-  '$SQUAD_DIR/run-wait' '$review_correctness_event' '$SQUAD_DIR/review-correctness-status.txt' advisor '$WAIT_TIMEOUT_SECONDS' 'Advisor correctness review'
-  cat '$SQUAD_DIR/review-correctness-status.txt'
-  cat '$SQUAD_DIR/review-correctness-result.txt'
+the file, ahead of the files-to-read section and everything else. Write the
+file now; it is launched together with the security lens below.
 
 ### Ask Advisor for a SECURITY review
 
@@ -4356,12 +5141,24 @@ the change - not a review of it. The Brakeman gate is shared evidence too, so
 referencing it does not break the independence of the two lenses.
 
 Open this task file with the output contract above; the contract stays FIRST in
-the file, ahead of the files-to-read section and everything else. Then run:
+the file, ahead of the files-to-read section and everything else.
 
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/review-security-status.txt' advisor '$SQUAD_DIR/run-review $SQUAD_DIR/review-security-task.txt $SQUAD_DIR/review-security-result.txt $SQUAD_DIR/review-security-status.txt $review_security_event $SQUAD_DIR/review-schema.json $SQUAD_DIR/title.txt security'
-  '$SQUAD_DIR/run-wait' '$review_security_event' '$SQUAD_DIR/review-security-status.txt' advisor '$WAIT_TIMEOUT_SECONDS' 'Advisor security review'
-  cat '$SQUAD_DIR/review-security-status.txt'
-  cat '$SQUAD_DIR/review-security-result.txt'
+### Run the review lenses (both at once)
+
+With BOTH task files written, run the lenses in ONE call. They run as two
+separate processes in the Advisor pane, each with its own task, result and
+status file, so independence is untouched - it is a property of the task text
+you wrote, not of running one after the other:
+
+  '$SQUAD_DIR/run-step' reviews both
+
+When review-scope.txt or a carry-forward means only one lens runs this round,
+launch just that one and record the other with write-lens-result (below):
+
+  '$SQUAD_DIR/run-step' reviews correctness
+  '$SQUAD_DIR/run-step' reviews security
+
+It returns when the selected lenses are done and prints both result files.
 
 ### Record a lens that did not run this round
 
@@ -4441,49 +5238,72 @@ tests and all three gates green. When Brakeman failed, quote the offending warni
 $SQUAD_DIR/brakeman-result.txt and require a real fix - never a narrowed scan. Reiterate that Coder must not
 create additional git worktrees and must keep all work in $WORKDIR. Reiterate
 that Coder must not run tmux kill-server, tmux kill-session, tmux kill-window,
-or tmux kill-pane, including for test cleanup. Restate the writing conventions,
-and say explicitly that a finding's checklist ID is for the task file only and
-must not appear in the code. Continue the exact Coder session:
+or tmux kill-pane, including for test cleanup. Say explicitly that a finding's
+checklist ID is for the task file only and must not appear in the code.
 
-  '$SQUAD_DIR/send-to' --status-file '$SQUAD_DIR/coder-status.txt' coder '$SQUAD_DIR/run-coder $SQUAD_DIR/coder-task.txt $SQUAD_DIR/coder-result.txt $SQUAD_DIR/coder-status.txt $coder_event $CODER_SESSION_ID $SQUAD_DIR/coder-schema.json resume $SQUAD_DIR/title.txt'
-  '$SQUAD_DIR/run-wait' '$coder_event' '$SQUAD_DIR/coder-status.txt' coder '$WAIT_TIMEOUT_SECONDS' 'Coder fix'
-  cat '$SQUAD_DIR/coder-status.txt'
-  cat '$SQUAD_DIR/coder-result.txt'
+A fix round normally runs in a FRESH Coder session (SQUAD_CODER_FIX_SESSION),
+so the task file must stand on its own: name the squad worktree $WORKDIR, say
+that the change under review is the uncommitted diff there (git diff HEAD plus
+untracked files), include the approved plan's acceptance criteria in one
+paragraph, and quote each finding in full. Tell Coder to read the diff before
+editing. Then run:
+
+  '$SQUAD_DIR/run-step' coder fix
+
+## Parent mode (only when the task says you coordinate other squads)
+
+A parent squad does not implement. It splits the work, starts one child squad
+per lane, answers the children's questions, and integrates. Three helpers are
+the ONLY sanctioned channel to a child - never tmux send-keys, capture-pane or
+sleep:
+
+  '$SQUAD_DIR/launch-child' '<short window name>' '<task text for the child>'
+  '$SQUAD_DIR/wait-child' <child-run-id>
+  '$SQUAD_DIR/tell-child' <child-run-id> '<reply>'
+
+launch-child starts a full squad in a new window of this tmux session, forked
+from the original repository's HEAD, and prints the child's run id. Write the
+child's brief into a file under $SQUAD_DIR first and point the task text at it.
+wait-child blocks until that child hands control over - a question for you, or
+its completion - and prints the child's full last report; its exit status is 0
+then, 3 if the child was closed, 124 on timeout. tell-child delivers your reply
+into the child's Manager as if PO had typed it. The turn guard will not let you
+end a turn while a child is waiting for an answer, unless you are yourself
+waiting for PO.
 
 ## Workflow
 
-0. Run '$SQUAD_DIR/await-po' clear at the start of every turn, including this one.
 1. Inspect the linked ticket or task context and update the provisional title.
-2. Ask Advisor for a structured implementation plan.
+2. Write advisor-task.txt and run '$SQUAD_DIR/run-step' advisor.
 3. Run '$SQUAD_DIR/await-po' mark 'plan approval', then show the plan to PO in
    Japanese and ask for approval. Waiting for plan approval is the most common
    place this squad sits idle without PO knowing, so the mark is not optional.
-4. Ask Coder to implement the approved plan.
-5. Read Coder status and structured verification report.
-6. Run the mandatory RuboCop helper and require status 0.
-7. Run the mandatory Brakeman helper and require status 0.
-8. Run the mandatory extra gate helper and require status 0.
-9. Run classify-diff to get this round's scope, round number and review_mode.
-10. Ask Advisor for the CORRECTNESS review at the scope review_mode gives - the
-   full diff in round 1, the delta plus that lens's own previous findings later
-   - unless the scope file skips it or it is genuinely carried forward. Record a
-   skip or a carry with write-lens-result.
-11. Ask Advisor for the SECURITY review of the same change, independently, under
-   the same rule. It runs even when the correctness lens returned must_fix, and
-   its task text never mentions the correctness result or its findings.
-12. Run merge-reviews to write the aggregate files for the GUI.
-13. Run capture-review-baseline for this round, so the next round can review
+   (A task that says explicitly not to wait for approval skips this step.)
+4. Write coder-task.txt and run '$SQUAD_DIR/run-step' coder initial.
+5. Read the Coder's structured verification report it printed.
+6. Run '$SQUAD_DIR/run-step' gates and require status 0.
+7. Run classify-diff to get this round's scope, round number and review_mode.
+8. Write the CORRECTNESS task at the scope review_mode gives - the full diff in
+   round 1, the delta plus that lens's own previous findings later - unless the
+   scope file skips it or it is genuinely carried forward.
+9. Write the SECURITY task for the same change, independently, under the same
+   rule. Its task text never mentions the correctness result or its findings.
+10. Run '$SQUAD_DIR/run-step' reviews both (or the one lens that runs), and
+   record a skip or a carry with write-lens-result.
+11. Run merge-reviews to write the aggregate files for the GUI.
+12. Run capture-review-baseline for this round, so the next round can review
    only what changes from here.
-14. If either lens status is non-zero, either lens verdict is must_fix, or
-   RuboCop, Brakeman or the extra gate failed, ask Coder to fix the issues -
+13. If either lens status is non-zero, either lens verdict is must_fix, or the
+   gates failed, write the fix task and run '$SQUAD_DIR/run-step' coder fix -
    UNLESS classify-diff reported final_round=yes, in which case mark and report
    to PO instead of starting another fix round. Pass the union of the findings
-   from both lenses.
-15. After every fix, repeat from step 5.
-16. Report completion to PO in Japanese. Include the squad worktree path, branch,
-   test commands and results, the mandatory RuboCop, Brakeman and extra gate
-   results, and any lens that was skipped, carried forward, or reviewed at delta
-   scope.
+   from both lenses. After every fix, repeat from step 5.
+14. If the verdict is pass but review_mode was delta, repeat from step 7: the
+   next round is the full confirmation round.
+15. Report completion to PO in Japanese. Include the squad worktree path, branch,
+   test commands and results, the gate results, and any lens that was skipped,
+   carried forward, or reviewed at delta scope. Then run
+   '$SQUAD_DIR/await-po' done '<one-line summary>'.
 PROMPT
 }
 
@@ -4503,28 +5323,18 @@ unrelated pane.
 
 - Those earlier commands are OBSOLETE. NEVER copy or reuse a command containing
   a literal pane ID, and never run 'tmux send-keys' yourself.
-- NEVER pass a pane ID to run-wait. It takes a role: manager, coder, or advisor.
-- ALWAYS address agents by role through the helpers, exactly as shown in the
-  Commands section above:
-
-    '$SQUAD_DIR/send-to' --status-file '<status file>' coder '<command>'
-    '$SQUAD_DIR/run-wait' '<event>' '<status file>' coder '$WAIT_TIMEOUT_SECONDS' '<label>'
-
-- When you START an agent step, always pass --status-file, naming the SAME
-  status file the following run-wait reads. It clears that file in your pane
-  before the keystrokes are queued, which is what stops run-wait from handing
-  you the PREVIOUS round's result. Never pass it to run-wait. Use the
-  no-option form only for a one-off command that writes no status file.
-
+- Every step goes through '$SQUAD_DIR/run-step', exactly as the Commands section
+  above says. Earlier turns of this conversation may show send-to and run-wait
+  commands with eight positional arguments; those are OBSOLETE. run-step
+  launches and waits in one call and takes no pane ID.
 - The helpers resolve the live pane for this run themselves. If one reports that
   a role cannot be resolved, report that to PO and stop; do not guess.
 - The Coder and Advisor panes of this resumed window are fresh shells: no agent
-  is mid-task, and the Coder resumes its own session only when you send
-  run-coder with the resume mode.
+  is mid-task. $SQUAD_DIR/step-inflight was cleared by the resume.
 - A resume does NOT answer any question you had asked PO, so an awaiting-PO
-  marker deliberately survived into this window. Your first action is still
-  '$SQUAD_DIR/await-po' clear - run it, then look at whether PO has actually
-  replied, and mark again if you are still waiting.
+  marker deliberately survived into this window. Look at whether PO has actually
+  replied (the hook clears the marker when they do), and mark again if you are
+  still waiting.
 PROMPT
 }
 
@@ -4620,6 +5430,9 @@ resume_run() {
   # covers the case where the working tree moved while the squad was closed. One
   # extra full review per resume is a price worth paying; resumes are rare.
   rm -f "$SQUAD_DIR/review-baseline.txt"
+  # The agent panes of the new window are fresh shells, so nothing is in
+  # flight whatever the old window was doing when it closed.
+  rm -f "$SQUAD_DIR/step-inflight" "$SQUAD_DIR/stop-guard.count"
   # Regenerated on resume for the same reason the helpers are: a run created
   # before a schema existed gets it as soon as it is resumed.
   generate_schemas
@@ -4745,6 +5558,10 @@ case "$1" in
     MANAGER_SESSION_ID="${SQUAD_GEN_MANAGER_SESSION_ID:-00000000-0000-0000-0000-000000000000}"
     CODER_SESSION_ID="${SQUAD_GEN_CODER_SESSION_ID:-00000000-0000-0000-0000-000000000001}"
     WINDOW_SHORT_NAME="${SQUAD_GEN_SHORT_NAME:-$(placeholder_window_name)}"
+    # Test entry point for parent mode: the generated stop-guard reports to
+    # $SQUAD_RUN_ROOT/<this id>/children. The real launch takes it from
+    # SQUAD_PARENT_RUN_ID after validating it.
+    PARENT_RUN_ID="${SQUAD_GEN_PARENT_RUN_ID:-}"
     WAIT_TIMEOUT_SECONDS="${SQUAD_WAIT_TIMEOUT_SECONDS:-7200}"
     [[ "$WAIT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || {
       echo "Error: SQUAD_WAIT_TIMEOUT_SECONDS must be a positive integer." >&2
@@ -4863,6 +5680,16 @@ else
 fi
 MANAGER_SESSION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
 CODER_SESSION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+# A squad started by another squad's launch-child helper. Validated so that a
+# stray value cannot point the child's reports at a directory that is not a run.
+PARENT_RUN_ID=""
+if [[ -n "${SQUAD_PARENT_RUN_ID:-}" ]]; then
+  if [[ -f "$SQUAD_RUN_ROOT/$SQUAD_PARENT_RUN_ID/state.env" ]]; then
+    PARENT_RUN_ID="$SQUAD_PARENT_RUN_ID"
+  else
+    echo "Warning: SQUAD_PARENT_RUN_ID=$SQUAD_PARENT_RUN_ID is not a known squad run; starting without a parent." >&2
+  fi
+fi
 
 # If the launch dies anywhere between creating the run directory and actually
 # starting the Manager, leave nothing behind: no orphaned run directory and no
@@ -5271,6 +6098,9 @@ Brakeman command:  ${BRAKEMAN_COMMAND:-(none: not a Ruby project or Brakeman not
 Extra gate:        ${EXTRA_GATE_COMMAND:-(none: no package.json gate script and no SQUAD_EXTRA_GATE_COMMAND, extra gate is skipped)}$EXTRA_GATE_SCOPE_NOTE
 Wait timeout:      $WAIT_TIMEOUT_SECONDS seconds
 Review rounds:     $REVIEW_MAX_ROUNDS maximum
+Coder fix rounds:  ${SQUAD_CODER_FIX_SESSION:-fresh} session
+Review reasoning:  ${SQUAD_REVIEW_REASONING:-high}
+Parent squad:      ${PARENT_RUN_ID:-(none)}
 INFO
 
 cat "$SQUAD_DIR/run-info.txt"
@@ -5348,8 +6178,18 @@ SQUAD_LAUNCH_COMMITTED=true
 
 set +e
 printf '[%s] Manager prompt sent for squad: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$SQUAD_TITLE"
-CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 claude --dangerously-skip-permissions \
+# BASH_*_TIMEOUT_MS: run-step blocks for as long as an agent works, and Claude
+# Code's Bash tool would otherwise cut it off at ten minutes - which is what
+# the "wait:Coder 10.0m" rows in the transcripts were - and hand the Manager a
+# chance to end its turn with the step half-waited. The timeout is the squad's
+# own wait timeout plus a margin, so run-wait's own 124 comes first.
+# --settings binds the Stop and UserPromptSubmit hooks to THIS session only.
+CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+BASH_DEFAULT_TIMEOUT_MS="$(( (WAIT_TIMEOUT_SECONDS + 300) * 1000 ))" \
+BASH_MAX_TIMEOUT_MS="$(( (WAIT_TIMEOUT_SECONDS + 300) * 1000 ))" \
+claude --dangerously-skip-permissions \
   --allowedTools "Bash Read Glob Grep WebFetch WebSearch" \
+  --settings "$SQUAD_DIR/manager-settings.json" \
   --append-system-prompt "$(cat "$SQUAD_DIR/manager-prompt.md")" \
   --session-id "$MANAGER_SESSION_ID" \
   "$TASK"

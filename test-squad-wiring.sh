@@ -281,8 +281,13 @@ check_contains "the conventions keep squad-local detail out of the code" \
   "$PROMPT" "never belongs in source code"
 check_contains "the conventions ask for English unless the project says otherwise" \
   "$PROMPT" "Write English. The exception is a project that asks for another"
-check_contains "every Coder task restates the conventions" \
+# The Coder's system prompt (run-coder) carries the conventions, so the Manager
+# is no longer asked to restate them in every task file - that was measured as
+# pure output-token cost. What a fix task must still say is where the ID goes.
+check_absent "the prompt no longer asks every Coder task to restate the conventions" \
   "$PROMPT" "Every Coder task file MUST restate the writing conventions"
+check_contains "the prompt says a fix task keeps the checklist ID out of the code" \
+  "$PROMPT" "belongs in the task file only"
 check_contains "the fix round keeps the checklist ID out of the code" \
   "$PROMPT" "must not appear in the code"
 check_contains "convention violations are should_fix, never must_fix" \
@@ -1823,21 +1828,26 @@ check_eq "the configured command lands in extra-gate-command.txt" \
 check_eq "with nothing configured the command file is empty" \
   "" "$(cat "$GEN/extra-gate-command.txt" 2>/dev/null)"
 
-check_contains "the prompt runs the extra gate before the review lenses" \
-  "$PROMPT" "After Brakeman and BEFORE the review lenses, ALWAYS run the extra gate helper"
-check_contains "the prompt requires status 0 from it" \
-  "$PROMPT" "Extra gate status must be 0."
-check_contains "the prompt invokes the generated helper" "$PROMPT" "run-extra-gate"
+# The three gates are one run-step call now; the extra gate is still named as
+# one of them, still before the lenses, still status 0.
+check_contains "the prompt runs the gates before the review lenses" \
+  "$PROMPT" "After each Coder run and BEFORE the review lenses, ALWAYS run"
+check_contains "the prompt requires status 0 from the gates" \
+  "$PROMPT" "run-step gates' and require status 0"
+check_contains "the prompt names the extra gate as one of the three" \
+  "$PROMPT" "then Brakeman and the extra gate side by side"
+check_contains "the gates helper invokes the generated extra gate helper" \
+  "$(cat "$GEN/run-gates")" "run-extra-gate"
 check_contains "the prompt keeps it a gate, not a third lens" \
   "$PROMPT" "The extra gate is a GATE too, never a review lens"
 check_contains "the prompt forbids narrowing the command to get past a failure" \
   "$PROMPT" "never edit it, never run only part of it"
-check_contains "the workflow numbers the extra gate as its own step" \
-  "$PROMPT" "8. Run the mandatory extra gate helper and require status 0."
-check_contains "a gate failure is a fix round, like the other two" \
-  "$PROMPT" "RuboCop, Brakeman or the extra gate failed"
-check_contains "the resume prompt carries the extra gate too" \
-  "$RESUME_PROMPT" "Extra gate status must be 0."
+check_contains "the workflow numbers the gates as their own step" \
+  "$PROMPT" "6. Run '$GEN/run-step' gates and require status 0."
+check_contains "a gate failure is a fix round, like a lens must_fix" \
+  "$PROMPT" "gates failed, write the fix task"
+check_contains "the resume prompt carries the gates too" \
+  "$RESUME_PROMPT" "run-step gates' and require status 0"
 check_contains "the extra gate is documented in the usage text" \
   "$("$SQUAD" --help 2>&1)" "SQUAD_EXTRA_GATE_COMMAND"
 
@@ -1963,7 +1973,10 @@ else
   # shared helpers, and that is the only thing making those assertions speak for
   # it too - so a regression landing in one script and not the other is caught
   # here rather than silently going unreviewed on the herdr side.
-  for shared in classify-diff capture-review-baseline write-lens-result; do
+  # classify-diff left this list when squad gained the confirmation round
+  # (a delta-round pass is re-read at full scope); squad-herdr is frozen and
+  # does not follow.
+  for shared in capture-review-baseline write-lens-result; do
     if diff -q "$GEN/$shared" "$HGEN/$shared" >/dev/null 2>&1; then
       ok "squad and squad-herdr generate an identical $shared"
     else

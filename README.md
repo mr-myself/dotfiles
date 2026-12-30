@@ -59,7 +59,7 @@ ln -s ~/mr-myself/setup/dotfiles/_takt/projects/track-manager \
 
 | command | what it does |
 | --- | --- |
-| `squad <task>` | A git worktree plus three AI agents in tmux panes: Manager and Coder (Claude Code), Advisor (Codex). Gated on RuboCop and Brakeman. |
+| `squad <task>` | A git worktree plus three AI agents in tmux panes: Manager and Coder (Claude Code), Advisor (Codex). Gated on RuboCop, Brakeman and the project's own gate command. |
 | `vet <pr>` | Reviews a GitHub PR with two independent read-only reviewers and writes one `report.html`. Never edits code, never posts. |
 | `deck <title>` | One agent interviews you in Japanese, writes the storyboard itself, and gates the result on measured geometry. |
 | `whatdid [date]` | Collects what you did from git, squad, Claude logs, reviews and the calendar. |
@@ -73,15 +73,52 @@ ln -s ~/mr-myself/setup/dotfiles/_takt/projects/track-manager \
 
 Run any of them with `--help`.
 
+### How a squad is kept moving
+
+The Manager is an interactive `claude` session, and an interactive session
+does nothing between turns. Measured over the retained runs before this was
+addressed, 76% of all squad wall-clock time was spent waiting on nobody: the
+Manager had launched an agent, written "I'll check back", and ended its turn.
+Three things in the generated run directory now make that structurally
+impossible rather than merely forbidden:
+
+- **`run-step`** launches a step in its pane and waits for it in ONE call
+  (`run-step advisor`, `coder initial|fix`, `gates`, `reviews both`). The
+  Manager's Bash tool timeout is raised to the squad's own wait timeout so
+  the call is never cut off at ten minutes. `gates` runs RuboCop, then
+  Brakeman and the extra gate side by side; `reviews` runs the two lenses
+  side by side from their two separate task files.
+- **`stop-guard`**, a Claude Code `Stop` hook bound to the session through
+  `--settings`, lets a turn end only after `await-po mark` (waiting for you)
+  or `await-po done` (finished and reported), or when nothing is in flight -
+  and sends the Manager back otherwise, three times at most.
+- **`on-po-message`**, a `UserPromptSubmit` hook, lowers the badge and resets
+  the guard when you type, so the Manager no longer has to.
+
+`await-po done` also notifies the desktop, so a finished squad says so. Fix
+rounds start a **fresh Coder session** by default (`SQUAD_CODER_FIX_SESSION`),
+the review lenses run at codex reasoning `high` (`SQUAD_REVIEW_REASONING`), and
+a pass reached in a delta round is followed by one full-diff confirmation round.
+
+A squad that coordinates other squads uses `launch-child`, `wait-child` and
+`tell-child` from its run directory; a child started that way reports to its
+parent's `children/` directory every time it hands control over, and the
+parent's own turn guard holds it until every waiting child has an answer.
+
 ## Tests
 
 Four wiring harnesses assert the surface that squad, vet and deck *generate* -
 Manager prompts, per-lens checklists, gates, helper scripts - and they are what
-stands between a one-character edit to a 4,800-line generator and a squad that
-silently reviews the wrong diff.
+stands between a one-character edit to a 5,000-line generator and a squad that
+silently reviews the wrong diff. Three runtime suites run squad's generated
+helpers for real: `test-run-wait.sh` and `test-step-integration.sh` against a
+private tmux server, `test-step-runner.sh` with stubbed agents.
 
 ```sh
 ./test-squad-wiring.sh
+./test-step-runner.sh
+./test-step-integration.sh
+./test-run-wait.sh
 ./test-vet-wiring.sh
 ./test-vet-autoclose.sh
 ./test-deck-wiring.sh
