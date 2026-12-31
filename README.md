@@ -67,6 +67,7 @@ ln -s ~/mr-myself/setup/dotfiles/_takt/projects/track-manager \
 | `prefix w` | Pick any window in any session. squad and deck name their windows after the run, so this is the index of work in flight. |
 | `prefix C` | A new window in the MAIN repository rather than the squad worktree the pane is in. |
 | `main` | The same jump, in the current shell. |
+| `prefix [` then `v` / `y` | Copy out of one pane. iTerm's own drag takes whole screen rows, so in a three-pane squad it glues the neighbours on; copy mode knows where the pane ends, rejoins wrapped lines and pipes the result to `pbcopy`. |
 | `tips` | What to reach for, indexed by the situation. `tips <word>` filters, `tips -r` is one at random, `tips --here` reads the directory and tmux you are in. |
 | `ctrl-g` | Jump to any project directory by name. `proj-dirs` is the candidate list - fzf's own default walks $HOME and never finishes here. |
 | `deck check` | Open a rendered deck's PDF. |
@@ -94,6 +95,14 @@ impossible rather than merely forbidden:
   and sends the Manager back otherwise, three times at most.
 - **`on-po-message`**, a `UserPromptSubmit` hook, lowers the badge and resets
   the guard when you type, so the Manager no longer has to.
+
+The Manager prompt itself is split the same way a skill library is: an
+always-on core of about 8KB (roles, how to end a turn, the hard rules) and one
+`guide/<phase>.md` per phase that the Manager reads when it enters that phase.
+The previous 51KB prompt was re-read on every turn, and the stall it
+forbade in capital letters happened anyway; what stopped it was a mechanism.
+Rules that can be mechanisms are: `run-step reviews` runs merge-reviews and
+capture-review-baseline itself once the lenses return.
 
 `await-po done` also notifies the desktop, so a finished squad says so. Fix
 rounds start a **fresh Coder session** by default (`SQUAD_CODER_FIX_SESSION`),

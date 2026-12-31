@@ -53,8 +53,13 @@ export TMUX_STUB_LOG="$ROOT/tmux.log"
 export NOTIFY_STUB_LOG="$ROOT/notify.log"
 export PATH="$ROOT/bin:$PATH"
 
+REPO="$ROOT/repo"
+mkdir -p "$REPO" && git -C "$REPO" init -q && git -C "$REPO" config user.email t@t && git -C "$REPO" config user.name t
+printf 'a\n' > "$REPO/a.rb" && git -C "$REPO" add a.rb && git -C "$REPO" commit -q -m init
+printf 'b\n' >> "$REPO/a.rb"
 GEN="$SQUAD_STATE_ROOT/runs/run-1"
 SQUAD_GEN_RUN_ID=run-1 SQUAD_GEN_CODER_SESSION_ID=cccccccc-0000-0000-0000-000000000001 \
+  SQUAD_GEN_WORKDIR="$REPO" SQUAD_GEN_REPO_ROOT="$REPO" \
   "$SQUAD" gen-helpers "$GEN" > "$ROOT/gen.out" 2>&1
 check_eq "gen-helpers succeeds" "0" "$?"
 printf 'RUN_ID=run-1\nRUN_STATUS=running\n' > "$GEN/state.env"
@@ -83,7 +88,16 @@ printf 'AWAITING_PO=1\nAWAITING_PO_REASON=specific\n' > "$GEN/awaiting-po.env"
 printf '{}' | "$GEN/on-ask-po"
 check_contains "on-ask-po keeps a reason the Manager already gave" "$(cat "$GEN/awaiting-po.env")" "specific"
 rm -f "$GEN/awaiting-po.env"
-PROMPT="$(cat "$GEN/manager-prompt.md")"
+# The core prompt is small and the phase procedures live in guide/*.md, read
+# when a phase begins. Invariants may sit in either; size is pinned separately.
+CORE="$(cat "$GEN/manager-prompt.md")"
+PROMPT="$(cat "$GEN/manager-prompt.md" "$GEN"/guide/*.md)"
+core_bytes="$(wc -c < "$GEN/manager-prompt.md" | tr -d ' ')"
+if (( core_bytes < 12000 )); then ok "the core prompt stays small ($core_bytes bytes)"; else no "the core prompt stays small" "$core_bytes bytes"; fi
+for g in plan implement review fix report parent; do check_file "guide/$g.md is generated" "$GEN/guide/$g.md"; done
+check_contains "the core prompt points at the guides" "$CORE" "guide/review.md"
+check_contains "the core keeps the turn-ending rules" "$CORE" "## Ending a turn"
+check_contains "the core keeps lens independence" "$CORE" "LENS INDEPENDENCE IS ABSOLUTE"
 check_contains "the prompt launches through run-step" "$PROMPT" "'$GEN/run-step' coder initial"
 check_contains "the prompt runs the gates through run-step" "$PROMPT" "'$GEN/run-step' gates"
 check_contains "the prompt runs both lenses in one call" "$PROMPT" "'$GEN/run-step' reviews both"
@@ -334,7 +348,23 @@ out="$("$GEN/run-step" reviews both 2>&1)"
 check_contains "reviews launched run-reviews with both lenses" "$(tail -n 1 "$GEN/send-to.log")" "advisor $GEN/run-reviews both"
 check_contains "reviews prints the correctness result" "$out" '{"verdict":"pass"}'
 check_contains "reviews prints the security result" "$out" '{"verdict":"must_fix"}'
-check_contains "reviews reminds of merge-reviews" "$out" "then run merge-reviews"
+check_contains "reviews merges the two lens results itself" "$out" "=== aggregate: status"
+
+# run-step merge: the deterministic tail on its own
+rm -f "$GEN/review-security-result.txt" "$GEN/review-result.txt" "$GEN/review-baseline.txt"
+out="$("$GEN/run-step" merge 2>&1)"; rc=$?
+check_eq "merge refuses when a lens result is missing" "3" "$rc"
+check_contains "...and says which lens and what to do" "$out" "security: missing"
+check_contains "...naming write-lens-result" "$out" "write-lens-result"
+GOOD='{"verdict":"pass","summary":"ok","must_fix":[],"should_fix":[],"test_gaps":[]}'
+printf '%s\n' "$GOOD" > "$GEN/review-correctness-result.txt"; printf '0\n' > "$GEN/review-correctness-status.txt"
+printf '%s\n' "$GOOD" > "$GEN/review-security-result.txt"; printf '0\n' > "$GEN/review-security-status.txt"
+printf '2\n' > "$GEN/review-round.txt"
+out="$("$GEN/run-step" merge 2>&1)"; rc=$?
+check_eq "merge returns the aggregate status" "0" "$rc"
+check_eq "merge writes the aggregate the GUI reads" "pass" "$(jq -r .verdict "$GEN/review-result.txt")"
+check_contains "merge captures the baseline for the round" "$(cat "$GEN/review-baseline.txt")" "round=2"
+check_contains "merge prints the verdict" "$out" "verdict pass"
 echo ""
 
 # ================================================================ run-gates ==
@@ -475,10 +505,6 @@ echo ""
 
 # ======================================================= confirmation round ==
 echo "classify-diff (a delta pass is followed by a full confirmation round)"
-REPO="$ROOT/repo"
-mkdir -p "$REPO" && git -C "$REPO" init -q && git -C "$REPO" config user.email t@t && git -C "$REPO" config user.name t
-printf 'a\n' > "$REPO/a.rb" && git -C "$REPO" add a.rb && git -C "$REPO" commit -q -m init
-printf 'b\n' >> "$REPO/a.rb"
 CD="$ROOT/cd"; mkdir -p "$CD"
 classify() { "$GEN/classify-diff" "$REPO" "$CD/scope" "$CD/round" 5 "$CD/baseline" "$CD/delta" "$CD/changed" >/dev/null 2>&1; }
 classify

@@ -196,7 +196,20 @@ echo ""
 # ========================================================= the Manager prompt ==
 echo "the generated Manager prompt (what it no longer says, and what it must)"
 
-PROMPT="$(cat "$GEN/manager-prompt.md")"
+# The Manager prompt is a small always-on core plus per-phase guides that the
+# Manager reads when it enters a phase (guide/*.md). The invariants below may
+# live in either, so they are asserted against the two together; the core's
+# size is pinned on its own, because keeping it small is the point.
+PROMPT="$(cat "$GEN/manager-prompt.md" "$GEN"/guide/*.md)"
+core_bytes="$(wc -c < "$GEN/manager-prompt.md" | tr -d ' ')"
+if (( core_bytes < 12000 )); then
+  ok "the always-on core prompt stays under 12KB ($core_bytes bytes)"
+else
+  no "the always-on core prompt stays under 12KB" "$core_bytes bytes"
+fi
+for g in plan implement review fix report parent; do
+  check_file "guide/$g.md is generated" "$GEN/guide/$g.md"
+done
 
 # What the token-cost work removed.
 check_absent "the prompt no longer commands pasting the checklist into a task" \
@@ -309,9 +322,9 @@ check_contains "the correctness section repeats that the contract stays first" \
 
 # ...and the contract section must physically precede both lens sections, or
 # the Manager reads the lens instructions before it knows the contract exists.
-contract_line="$(grep -n -F -m1 '### The output contract' "$GEN/manager-prompt.md" | cut -d: -f1)"
-correctness_line="$(grep -n -F -m1 '### Ask Advisor for a CORRECTNESS review' "$GEN/manager-prompt.md" | cut -d: -f1)"
-security_line="$(grep -n -F -m1 '### Ask Advisor for a SECURITY review' "$GEN/manager-prompt.md" | cut -d: -f1)"
+contract_line="$(grep -n -F -m1 '### The output contract' "$GEN/guide/review.md" | cut -d: -f1)"
+correctness_line="$(grep -n -F -m1 '### Ask Advisor for a CORRECTNESS review' "$GEN/guide/review.md" | cut -d: -f1)"
+security_line="$(grep -n -F -m1 '### Ask Advisor for a SECURITY review' "$GEN/guide/review.md" | cut -d: -f1)"
 if [[ -n "$contract_line" && -n "$correctness_line" && "$contract_line" -lt "$correctness_line" ]]; then
   ok "the output contract section precedes the correctness lens section"
 else
@@ -333,7 +346,7 @@ check_contains "the classifier states the same skip rule sentence" \
 # The resume prompt is the Manager prompt plus a migration note, so every rule
 # above has to survive into it too.
 RESUME_PROMPT="$(cat "$GEN/manager-resume-prompt.md")"
-check_contains "the resume prompt carries the skip rule too" "$RESUME_PROMPT" "$RULE"
+check_contains "the resume prompt points the Manager at the phase guides" "$RESUME_PROMPT" "guide/<phase>.md"
 check_absent "the resume prompt does not command pasting the checklist" \
   "$RESUME_PROMPT" "Paste its contents"
 
@@ -1502,12 +1515,12 @@ done
 SQUAD_REVIEW_MAX_ROUNDS="" "$SQUAD" gen-helpers "$ROOT/gen-empty-cap" >/dev/null 2>&1
 check_eq "an empty SQUAD_REVIEW_MAX_ROUNDS falls back to the default" "0" "$?"
 check_contains "the default cap is 3 rounds" \
-  "$(cat "$ROOT/gen-empty-cap/manager-prompt.md")" "HARD cap of 4 review rounds"
+  "$(cat "$ROOT/gen-empty-cap/guide/review.md")" "HARD cap of 4 review rounds"
 
 GOOD_OUT="$(SQUAD_REVIEW_MAX_ROUNDS=7 "$SQUAD" gen-helpers "$ROOT/gen-7" 2>&1)"
 check_eq "SQUAD_REVIEW_MAX_ROUNDS accepts a positive integer" "0" "$?"
 check_contains "the cap reaches the Manager prompt" \
-  "$(cat "$ROOT/gen-7/manager-prompt.md")" "HARD cap of 7 review rounds"
+  "$(cat "$ROOT/gen-7/guide/review.md")" "HARD cap of 7 review rounds"
 check_absent "gen-helpers with a good cap says nothing about an error" \
   "$GOOD_OUT" "must be a positive integer"
 
@@ -1831,23 +1844,23 @@ check_eq "with nothing configured the command file is empty" \
 # The three gates are one run-step call now; the extra gate is still named as
 # one of them, still before the lenses, still status 0.
 check_contains "the prompt runs the gates before the review lenses" \
-  "$PROMPT" "After each Coder run and BEFORE the review lenses, ALWAYS run"
+  "$PROMPT" "before any review, after the Coder and after every fix"
 check_contains "the prompt requires status 0 from the gates" \
-  "$PROMPT" "run-step gates' and require status 0"
+  "$PROMPT" "run-step' gates and require 0"
 check_contains "the prompt names the extra gate as one of the three" \
-  "$PROMPT" "then Brakeman, then the extra gate"
+  "$PROMPT" "then the extra gate (ONE"
 check_contains "the gates helper invokes the generated extra gate helper" \
   "$(cat "$GEN/run-gates")" "run-extra-gate"
 check_contains "the prompt keeps it a gate, not a third lens" \
-  "$PROMPT" "The extra gate is a GATE too, never a review lens"
+  "$PROMPT" "never a review verdict and never an input to"
 check_contains "the prompt forbids narrowing the command to get past a failure" \
-  "$PROMPT" "never edit it, never run only part of it"
-check_contains "the workflow numbers the gates as their own step" \
-  "$PROMPT" "6. Run '$GEN/run-step' gates and require status 0."
+  "$PROMPT" "Never narrow a gate command to get past a failure"
+check_contains "the workflow runs the gates right after the Coder" \
+  "$PROMPT" "initial, then '$GEN/run-step' gates and require 0"
 check_contains "a gate failure is a fix round, like a lens must_fix" \
-  "$PROMPT" "gates failed, write the fix task"
+  "$PROMPT" "or the gates failed: guide/fix.md"
 check_contains "the resume prompt carries the gates too" \
-  "$RESUME_PROMPT" "run-step gates' and require status 0"
+  "$RESUME_PROMPT" "run-step' gates"
 check_contains "the extra gate is documented in the usage text" \
   "$("$SQUAD" --help 2>&1)" "SQUAD_EXTRA_GATE_COMMAND"
 
