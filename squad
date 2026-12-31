@@ -49,7 +49,7 @@ Inspection:
 
 Environment:
   SQUAD_REVIEW_MAX_ROUNDS   Hard cap on review -> fix -> review rounds. A
-                            positive integer; default 3. At the cap the Manager
+                            positive integer; default 4. At the cap the Manager
                             reports to you instead of starting another fix round.
   SQUAD_WAIT_TIMEOUT_SECONDS
                             Fallback timeout for waiting on an agent. A positive
@@ -640,7 +640,11 @@ There is no isolation from existing files; be careful not to destroy them."
 #
 # Same validation idiom as SQUAD_WAIT_TIMEOUT_SECONDS, deliberately: validated
 # before anything is created, message to stderr, exit 1.
-SQUAD_REVIEW_MAX_ROUNDS_DEFAULT=3
+# 4, not 3: a pass reached at delta scope is followed by a full-diff
+# confirmation round, and with a cap of 3 that round collided with the cap on
+# the first real run (round 1 full, round 2 delta must_fix, round 3 delta pass,
+# no room left to confirm).
+SQUAD_REVIEW_MAX_ROUNDS_DEFAULT=4
 resolve_review_max_rounds() {
   REVIEW_MAX_ROUNDS="${SQUAD_REVIEW_MAX_ROUNDS:-$SQUAD_REVIEW_MAX_ROUNDS_DEFAULT}"
   [[ "$REVIEW_MAX_ROUNDS" =~ ^[1-9][0-9]*$ ]] || {

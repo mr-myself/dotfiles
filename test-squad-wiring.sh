@@ -253,7 +253,7 @@ check_contains "the prompt states lens independence as absolute" \
 check_contains "lens independence covers carried and skipped lenses too" \
   "$PROMPT" "re-run lens, for a carried-forward lens and for a skipped one alike"
 check_contains "the prompt states the round cap" \
-  "$PROMPT" "There is a HARD cap of 3 review rounds"
+  "$PROMPT" "There is a HARD cap of 4 review rounds"
 check_contains "the round cap requires marking PO instead of another fix round" \
   "$PROMPT" "await-po' mark 'review round cap"
 check_contains "round 1 still runs both lenses" \
@@ -1502,7 +1502,7 @@ done
 SQUAD_REVIEW_MAX_ROUNDS="" "$SQUAD" gen-helpers "$ROOT/gen-empty-cap" >/dev/null 2>&1
 check_eq "an empty SQUAD_REVIEW_MAX_ROUNDS falls back to the default" "0" "$?"
 check_contains "the default cap is 3 rounds" \
-  "$(cat "$ROOT/gen-empty-cap/manager-prompt.md")" "HARD cap of 3 review rounds"
+  "$(cat "$ROOT/gen-empty-cap/manager-prompt.md")" "HARD cap of 4 review rounds"
 
 GOOD_OUT="$(SQUAD_REVIEW_MAX_ROUNDS=7 "$SQUAD" gen-helpers "$ROOT/gen-7" 2>&1)"
 check_eq "SQUAD_REVIEW_MAX_ROUNDS accepts a positive integer" "0" "$?"
