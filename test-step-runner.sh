@@ -367,6 +367,46 @@ check_contains "merge captures the baseline for the round" "$(cat "$GEN/review-b
 check_contains "merge prints the verdict" "$out" "verdict pass"
 echo ""
 
+# ============================================================== run-screens ==
+echo "run-screens (evidence for the lens and PO; never a gate)"
+SC="$ROOT/screens-repo"
+mkdir -p "$SC/bin" && git -C "$SC" init -q && git -C "$SC" config user.email t@t && git -C "$SC" config user.name t
+printf 'x\n' > "$SC/lib.rb" && git -C "$SC" add lib.rb && git -C "$SC" commit -q -m init
+cat > "$SC/bin/verify" <<'STUB'
+#!/usr/bin/env bash
+# args: screens ; writes one PNG-named file where squad says
+[[ "$1" == "screens" ]] || exit 2
+mkdir -p "$SQUAD_SCREENS_DIR"
+printf 'png' > "$SQUAD_SCREENS_DIR/home.png"
+echo "took 1 screenshot"
+STUB
+chmod +x "$SC/bin/verify"
+GEN_S="$SQUAD_STATE_ROOT/runs/run-screens"
+SQUAD_GEN_RUN_ID=run-screens SQUAD_GEN_WORKDIR="$SC" SQUAD_GEN_REPO_ROOT="$SC" "$SQUAD" gen-helpers "$GEN_S" >/dev/null 2>&1
+check_eq "gen-helpers writes an empty screens command by default" "" "$(cat "$GEN_S/screens-command.txt")"
+screens() { (cd "$SC" && "$GEN_S/run-screens" "$GEN_S/screens-command.txt" "$GEN_S/screens-result.txt" "$GEN_S/screens-status.txt" ev-screens "$GEN_S/screens" >/dev/null 2>&1); }
+printf 'y\n' >> "$SC/lib.rb"
+screens
+check_eq "no command: skipped with status 0" "0" "$(cat "$GEN_S/screens-status.txt")"
+check_contains "...and says so" "$(cat "$GEN_S/screens-result.txt")" "no screenshot command"
+printf 'bin/verify screens\n' > "$GEN_S/screens-command.txt"
+screens
+check_eq "a change with no UI file: skipped with status 0" "0" "$(cat "$GEN_S/screens-status.txt")"
+check_contains "...and says so" "$(cat "$GEN_S/screens-result.txt")" "no changed UI file"
+printf 'body{}\n' > "$SC/app.css"
+screens
+check_eq "a UI change with a command: runs it" "0" "$(cat "$GEN_S/screens-status.txt")"
+check_file "...and the PNG lands where squad said" "$GEN_S/screens/home.png"
+check_contains "...and the result lists the images" "$(cat "$GEN_S/screens-result.txt")" "screens/home.png"
+printf 'exit 7\n' > "$SC/bin/verify"
+screens
+check_eq "a failing screenshot command reports its status" "7" "$(cat "$GEN_S/screens-status.txt")"
+check_contains "the correctness lens attaches the PNGs" "$(cat "$GEN_S/run-review")" 'IMAGE_ARGS+=(-i "$png")'
+check_contains "...but the security lens does not" "$(cat "$GEN_S/run-review")" 'if [[ "$LENS" == "correctness" ]]; then'
+check_contains "the prompt has a screens step" "$(cat "$GEN/manager-prompt.md" "$GEN"/guide/*.md)" "run-step' screens"
+check_contains "the prompt teaches copy as an operator writes it" "$(cat "$GEN"/guide/implement.md)" "1泊, not 1夜"
+echo ""
+
 # ================================================================ run-gates ==
 echo "run-gates (one pane command, three gates in order)"
 for g in rubocop brakeman extra-gate; do

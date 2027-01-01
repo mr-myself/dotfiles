@@ -400,7 +400,7 @@ check_absent "no retired ID leaks into the security lens file" \
 # unconsumed form field cost the security lens tokens and tell it nothing, so
 # the routing must keep them out of it rather than fall through to the
 # unknown-prefix default of BOTH.
-for own_id in A11Y-001 DOC-001 INTEG-001 TEST-001 PERF-001 ARCH-001; do
+for own_id in A11Y-001 DOC-001 INTEG-001 TEST-001 PERF-001 ARCH-001 UI-001 JA-001; do
   check_contains "$own_id reaches the correctness lens" "$correctness_ids" "$own_id"
   check_absent "$own_id does not reach the security lens" "$security_ids" "$own_id"
 done

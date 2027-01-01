@@ -75,6 +75,13 @@ Environment:
                             is set to. Recorded per run, so a resume keeps it.
   SQUAD_CODER_MODEL         The model for the Coder. Unset by default, which
                             leaves Claude Code's own default in force.
+  SQUAD_SCREENS_COMMAND     The command that photographs the changed screens.
+                            Run in the squad worktree with SQUAD_SCREENS_DIR set
+                            to the directory the PNGs must land in, only when
+                            the change touched UI files. Default: bin/verify
+                            screens when the repository has it, else skipped.
+                            The PNGs are attached to the correctness review and
+                            listed in the completion report.
   SQUAD_CODER_FIX_SESSION   fresh (default) or resume. fresh starts a new Coder
                             session for every fix round, handing it the findings
                             and the diff; resume continues the implementation
@@ -226,6 +233,7 @@ write_state() {
     # the scope existed actually had: its gate was either an override or a
     # ci:gates script, and both of those are always.
     printf 'EXTRA_GATE_SCOPE=%q\n' "${EXTRA_GATE_SCOPE:-always}"
+    printf 'SCREENS_COMMAND=%q\n' "${SCREENS_COMMAND:-}"
     printf 'WAIT_TIMEOUT_SECONDS=%q\n' "$WAIT_TIMEOUT_SECONDS"
     # Defaulted for the same reason BRAKEMAN_COMMAND is: a run created before
     # the review round cap existed has no such key in state.env.
@@ -812,16 +820,17 @@ require_readable_checklist_config() {
 # format guarantees. Three groups, decided from the IDs the merged file really
 # contains:
 #
-#   correctness only  COR, ARCH, TEST, PERF, A11Y, DOC, INTEG
+#   correctness only  COR, ARCH, TEST, PERF, A11Y, DOC, INTEG, UI, JA
 #   security only     SEC
 #   BOTH lenses       DAT (data integrity), ERR (error and information
 #                     handling), COMPAT (compatibility) - each genuinely serves
 #                     both lenses - and every other prefix, known or not.
 #
-# A11Y, DOC and INTEG are named here rather than left to the unknown-prefix
-# default, which sends an item to BOTH lenses: contrast, stale prose and an
-# unconsumed form field are correctness questions, and the security lens pays
-# their token cost twice while having nothing to say about them.
+# A11Y, DOC, INTEG, UI and JA are named here rather than left to the
+# unknown-prefix default, which sends an item to BOTH lenses: contrast, stale
+# prose, an unconsumed form field, what a screenshot shows and how Japanese
+# copy reads are correctness questions, and the security lens pays their token
+# cost twice while having nothing to say about them.
 #
 # The two "only" sets are DISJOINT, so every item in checklist.merged.md lands
 # in at least one derived file. An unrecognised prefix (a project's own ID) goes
@@ -834,7 +843,8 @@ LENS_CHECKLIST_SELECT='
       lens_prefix as $p
       | if $lens == "security"
         then ($p != "COR" and $p != "ARCH" and $p != "TEST" and $p != "PERF"
-              and $p != "A11Y" and $p != "DOC" and $p != "INTEG")
+              and $p != "A11Y" and $p != "DOC" and $p != "INTEG"
+              and $p != "UI" and $p != "JA")
         else ($p != "SEC")
         end
     )
@@ -2090,10 +2100,35 @@ log ">>> Advisor $LENS review prompt sent."
 #   2. `exec review` silently ignores --output-schema (codex-cli 0.147.0): it
 #      writes prose into the -o file, which merge-reviews then rejects as not
 #      valid JSON. Plain `exec` honours the schema, as run-advisor does.
+# The correctness lens gets the screenshots the screens step took, as images
+# on the prompt. A lens that can SEE the changed screen judges layout, copy
+# and state that no diff shows. Capped, because a run that photographs every
+# route should not hand the lens a slideshow; the security lens reads code.
+IMAGE_ARGS=()
+if [[ "$LENS" == "correctness" ]]; then
+  SCREENS_DIR="$(dirname "$RESULT_FILE")/screens"
+  if [[ -d "$SCREENS_DIR" ]]; then
+    count=0
+    while IFS= read -r png; do
+      [[ -n "$png" ]] || continue
+      IMAGE_ARGS+=(-i "$png")
+      count=$((count + 1))
+      [[ "$count" -lt 12 ]] || break
+    done < <(find "$SCREENS_DIR" -maxdepth 2 -type f -name '*.png' 2>/dev/null | sort)
+    [[ "$count" -eq 0 ]] || log ">>> attaching $count screenshot(s) from $SCREENS_DIR"
+  fi
+fi
+# bash 3.2 cannot expand an empty array under set -u; hence the guard.
+if [[ "${#IMAGE_ARGS[@]}" -gt 0 ]]; then
+  set -- "${IMAGE_ARGS[@]}"
+else
+  set --
+fi
 codex -a never -s read-only -c "model_reasoning_effort=\"$REVIEW_REASONING\"" exec \
   --json \
   --output-schema "$SCHEMA_FILE" \
   -o "$RESULT_FILE" \
+  "$@" \
   "$(cat "$TASK_FILE")" |
   tee "$STREAM_FILE" |
   jq --unbuffered -r '
@@ -3901,6 +3936,113 @@ exit "$GATE_STATUS"
 HELPER
   chmod +x "$SQUAD_DIR/run-extra-gate"
 
+  # The screens step: photograph the changed screens with the product's own
+  # command. Evidence, not a gate - see run-step screens.
+  cat > "$SQUAD_DIR/run-screens" <<'HELPER'
+#!/usr/bin/env bash
+set -euo pipefail
+COMMAND_FILE="$1"
+RESULT_FILE="$2"
+STATUS_FILE="$3"
+EVENT="$4"
+SCREENS_DIR="$5"
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+set_title() {
+  if [[ -n "${TMUX_PANE:-}" ]]; then
+    tmux select-pane -t "$TMUX_PANE" -T "Coder: $1"
+  else
+    tmux select-pane -T "Coder: $1"
+  fi
+}
+
+finish() {
+  rc=$?
+  trap - EXIT
+  printf '%s\n' "$rc" > "$STATUS_FILE"
+  if [[ "$rc" -eq 0 ]]; then
+    set_title "Screens done $(date '+%H:%M:%S')"
+  else
+    set_title "Screens failed($rc) $(date '+%H:%M:%S')"
+  fi
+  tmux wait-for -S "$EVENT"
+  exit "$rc"
+}
+trap finish EXIT
+rm -f "$STATUS_FILE"
+
+set_title "Screens since $(date '+%H:%M:%S')"
+log ">>> Screens starting..."
+
+BASE_COMMAND="$(cat "$COMMAND_FILE")"
+if [[ -z "$BASE_COMMAND" ]]; then
+  {
+    log ">>> Screens skipped: no screenshot command (no bin/verify, no SQUAD_SCREENS_COMMAND)."
+    printf 'Screens skipped: no screenshot command configured.\n'
+  } | tee "$RESULT_FILE"
+  exit 0
+fi
+
+# Only a change that touched something a screen is made of gets photographed.
+# Same listing as the other gates: tracked changes against HEAD plus untracked
+# files. Extensions, not paths, because every framework keeps its views
+# somewhere else.
+UI_CHANGED=""
+while IFS= read -r file; do
+  case "$file" in
+    *.tsx|*.jsx|*.vue|*.svelte|*.astro|*.css|*.scss|*.sass|*.less|*.html|*.erb|*.haml|*.slim|*.mdx)
+      UI_CHANGED="yes" ;;
+    *-copy.ts|*/copy.ts|*-copy.tsx)
+      UI_CHANGED="yes" ;;
+  esac
+done < <(
+  {
+    if git rev-parse --verify --quiet HEAD >/dev/null; then
+      git diff --name-only --diff-filter=ACMRTD HEAD --
+    fi
+    git ls-files --others --exclude-standard
+  } | sort -u
+)
+if [[ -z "$UI_CHANGED" ]]; then
+  {
+    log ">>> Screens skipped: the change touched no UI file."
+    printf 'Screens skipped: no changed UI file.\n'
+  } | tee "$RESULT_FILE"
+  exit 0
+fi
+
+mkdir -p "$SCREENS_DIR"
+{
+  printf 'Screens command: %s\n' "$BASE_COMMAND"
+  printf 'Output directory: %s\n\n' "$SCREENS_DIR"
+} > "$RESULT_FILE"
+log ">>> Screens command: $BASE_COMMAND -> $SCREENS_DIR"
+
+set +e
+SQUAD_SCREENS_DIR="$SCREENS_DIR" CI="${CI:-1}" bash -lc "$BASE_COMMAND" 2>&1 |
+  tee -a "$RESULT_FILE" |
+  while IFS= read -r line; do log "$line"; done
+SCREENS_STATUS="${PIPESTATUS[0]}"
+set -e
+
+{
+  printf '\nScreens exit status: %s\n' "$SCREENS_STATUS"
+  printf 'Images:\n'
+  find "$SCREENS_DIR" -maxdepth 2 -type f -name '*.png' 2>/dev/null | sort
+} >> "$RESULT_FILE"
+count="$(find "$SCREENS_DIR" -maxdepth 2 -type f -name '*.png' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$SCREENS_STATUS" -eq 0 ]]; then
+  log ">>> Screens done: $count image(s) in $SCREENS_DIR."
+else
+  log ">>> Screens FAILED with status $SCREENS_STATUS ($count image(s) were still written)."
+fi
+exit "$SCREENS_STATUS"
+HELPER
+  chmod +x "$SQUAD_DIR/run-screens"
+
   generate_step_helpers
 }
 
@@ -3955,7 +4097,8 @@ generate_step_helpers() {
 #
 #   run-step advisor                         plan: advisor-task.txt -> advisor-result.txt
 #   run-step coder initial|fix               coder-task.txt -> coder-result.txt
-#   run-step gates                           RuboCop, then Brakeman and the extra gate in parallel
+#   run-step gates                           RuboCop, Brakeman and the extra gate, in order
+#   run-step screens                         photograph the changed screens (evidence, not a gate)
 #   run-step reviews [both|correctness|security]
 #                                            the selected lenses, in parallel, independently,
 #                                            then merge-reviews and capture-review-baseline
@@ -3977,7 +4120,7 @@ INFLIGHT="$T/step-inflight"
 
 log() { printf '[%s] run-step: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 usage() {
-  printf 'Usage: run-step advisor | coder initial|fix | gates | reviews [both|correctness|security] | merge | wait <advisor|coder|gates|reviews>\n' >&2
+  printf 'Usage: run-step advisor | coder initial|fix | gates | screens | reviews [both|correctness|security] | merge | wait <advisor|coder|gates|screens|reviews>\n' >&2
   exit 2
 }
 require_file() {
@@ -4045,6 +4188,8 @@ resolve() {
       ROLE=coder; EVENT="squad-$RUN_ID-coder"; STATUS="$T/coder-status.txt"; LABEL="Coder" ;;
     gates)
       ROLE=coder; EVENT="squad-$RUN_ID-gates"; STATUS="$T/gates-status.txt"; LABEL="Gates" ;;
+    screens)
+      ROLE=coder; EVENT="squad-$RUN_ID-screens"; STATUS="$T/screens-status.txt"; LABEL="Screens" ;;
     reviews)
       ROLE=advisor; EVENT="squad-$RUN_ID-reviews"; STATUS="$T/reviews-status.txt"; LABEL="Advisor reviews" ;;
     *) usage ;;
@@ -4082,6 +4227,10 @@ case "$STEP" in
   gates)
     resolve gates
     printf -v CMD '%q ' "$T/run-gates" "$STATUS" "$EVENT"
+    ;;
+  screens)
+    resolve screens
+    printf -v CMD '%q ' "$T/run-screens" "$T/screens-command.txt" "$T/screens-result.txt" "$STATUS" "$EVENT" "$T/screens"
     ;;
   reviews)
     WHICH="${1:-both}"
@@ -4179,6 +4328,19 @@ case "$SHOW" in
     tail_on_failure "Brakeman" "$T/brakeman-status.txt" "$T/brakeman-result.txt"
     tail_on_failure "Extra gate" "$T/extra-gate-status.txt" "$T/extra-gate-result.txt"
     printf 'Full logs: %s/{rubocop,brakeman,extra-gate}-result.txt\n' "$T"
+    ;;
+  screens)
+    if [[ "$RC" -eq 0 ]]; then
+      head -n 1 "$T/screens-result.txt" 2>/dev/null || true
+    else
+      printf 'Screens FAILED. Last 40 lines of %s:\n' "$T/screens-result.txt"
+      tail -n 40 "$T/screens-result.txt" 2>/dev/null | sed 's/^/    /'
+    fi
+    SHOTS="$(find "$T/screens" -maxdepth 2 -type f -name '*.png' 2>/dev/null | sort || true)"
+    if [[ -n "$SHOTS" ]]; then
+      printf 'Images (attached to the correctness lens; show them to PO with imgcat):\n'
+      printf '%s\n' "$SHOTS" | sed 's/^/  imgcat /'
+    fi
     ;;
   reviews)
     for lens in correctness security; do
@@ -4839,7 +5001,8 @@ Read the guide for a phase when you enter it, with cat. Each is short.
 2. Mark 'plan approval', show the plan to PO in Japanese, stop. (A task that
    says explicitly not to wait for approval skips this.)
 3. guide/implement.md: write coder-task.txt, run '$SQUAD_DIR/run-step' coder
-   initial, then '$SQUAD_DIR/run-step' gates and require 0.
+   initial, then '$SQUAD_DIR/run-step' gates and require 0, then
+   '$SQUAD_DIR/run-step' screens (evidence; a failure is reported, not looped).
 4. guide/review.md: run classify-diff, write the two lens tasks at the scope it
    gives, record a skip or carry with write-lens-result, run
    '$SQUAD_DIR/run-step' reviews both (or the one lens that runs). It merges
@@ -4946,6 +5109,30 @@ a non-zero status is always a real finding or a real failure. A failing gate
 prints its last 80 lines; do not cat a passing gate's log (one was 400KB).
 The gates are run ONCE per round, by you; the Coder is not asked to run the
 whole gate command.
+
+## Photograph the changed screens (after the gates, every round)
+
+  '$SQUAD_DIR/run-step' screens
+
+When the change touched a UI file (components, styles, templates, copy files)
+and the project provides a screenshot command (bin/verify screens, or
+SQUAD_SCREENS_COMMAND), this photographs the changed screens into
+$SQUAD_DIR/screens/. The PNGs are attached to the correctness lens and listed in
+your completion report, so PO sees what the change looks like without opening
+the app. It is EVIDENCE, not a gate: status 0 when skipped (no UI change, no
+command); a non-zero status is reported to PO as "the screens could not be
+photographed" and does not start a fix round by itself.
+
+## User-facing copy
+
+When the change adds or edits text a user reads - Japanese UI copy in
+particular - the Coder task must say: read the project's writing and
+terminology rules first (look for docs/design-system/writing*, docs/copy,
+a glossary or terms file, and follow them); write the copy as an operator in
+that business would say it, never as a translation of the English identifier
+(one night is 1泊, not 1夜; a guest is 宿泊者; a facility is 施設); keep the
+project's counters, politeness level and full-width conventions. A copy file
+change counts as a UI change for the screens step.
 PROMPT
 
   # --- guide/review.md ----------------------------------------------------------
@@ -5056,6 +5243,13 @@ and let that lens run unstructured; that is not a reason to skip it.
 
 ### Ask Advisor for a CORRECTNESS review
 
+If $SQUAD_DIR/screens/ holds PNGs from the screens step, run-review attaches
+them to this lens automatically; say in the task that screenshots of the
+changed screens are attached, name the screens, and ask the lens to check what
+is VISIBLE (layout, states, copy) against the acceptance criteria - the UI and
+JA checklist items are about that. When the change touches user-facing copy,
+name the project's writing and terminology rules as a file to read.
+
 Write $SQUAD_DIR/review-correctness-task.txt. Open it with the output contract
 above; the contract stays FIRST in the file, ahead of the files-to-read section
 and everything else. Its "Files to read before reviewing" section
@@ -5135,7 +5329,9 @@ Report to PO in Japanese: the squad worktree path ($WORKDIR) and branch
 ($BRANCH); test commands and results; the gate results; the review rounds with
 their scope (full / delta / confirmation) and any lens that was skipped or
 carried forward; anything outstanding (should_fix, test_gaps). Say plainly what
-was NOT verified. Then:
+was NOT verified. When $SQUAD_DIR/screens/ holds PNGs, list them as
+'imgcat <path>' lines so PO can look at every changed screen from the terminal;
+when the screens step failed or was skipped, say so and why. Then:
 
   '$SQUAD_DIR/await-po' done '<one-line summary>'
 
@@ -5279,6 +5475,9 @@ resume_run() {
   # the empty command, which the helper reports as a skip.
   printf '%s\n' "${EXTRA_GATE_COMMAND:-}" > "$SQUAD_DIR/extra-gate-command.txt"
   printf '%s\n' "${EXTRA_GATE_SCOPE:-always}" > "$SQUAD_DIR/extra-gate-command.scope"
+  # A run created before the screens step existed resolves to the empty
+  # command, which run-screens reports as a skip.
+  printf '%s\n' "${SCREENS_COMMAND:-}" > "$SQUAD_DIR/screens-command.txt"
   # Same reason: a squad created before the review round cap existed has no
   # REVIEW_MAX_ROUNDS in state.env, and the Manager prompt interpolates it. The
   # recorded value wins over the environment, exactly as WAIT_TIMEOUT_SECONDS
@@ -5460,6 +5659,7 @@ case "$1" in
     printf '%s\n' "${SQUAD_GEN_BRAKEMAN_COMMAND:-}" > "$SQUAD_DIR/brakeman-command.txt"
     printf '%s\n' "${SQUAD_GEN_EXTRA_GATE_COMMAND:-}" > "$SQUAD_DIR/extra-gate-command.txt"
     printf '%s\n' "${SQUAD_GEN_EXTRA_GATE_SCOPE:-always}" > "$SQUAD_DIR/extra-gate-command.scope"
+    printf '%s\n' "${SQUAD_GEN_SCREENS_COMMAND:-}" > "$SQUAD_DIR/screens-command.txt"
     printf '%s\n' "$SQUAD_TITLE" > "$SQUAD_DIR/title.txt"
     generate_schemas
     generate_review_checklist
@@ -5912,6 +6112,18 @@ else
   fi
 fi
 
+# The screenshot command: how the changed screens get photographed. Not a gate
+# - a picture is evidence for the correctness lens and for PO, and a failure to
+# take one is reported, not looped on. The product owns the command (the verify
+# contract's `screens` operation); squad only says where the PNGs go.
+if [[ -n "${SQUAD_SCREENS_COMMAND+x}" ]]; then
+  SCREENS_COMMAND="$SQUAD_SCREENS_COMMAND"
+elif [[ -x "$REPO_ROOT/bin/verify" ]]; then
+  SCREENS_COMMAND="bin/verify screens"
+else
+  SCREENS_COMMAND=""
+fi
+
 # A composed gate is squad's guess at what this project checks, so run-info says
 # so out loud. PO reading one line is the only review this guess ever gets.
 if [[ "$EXTRA_GATE_SCOPE" == "js-ts" ]]; then
@@ -5967,6 +6179,7 @@ Coder session:     $CODER_SESSION_ID
 RuboCop command:   ${RUBOCOP_COMMAND:-(none: not a Ruby project, RuboCop step is skipped)}
 Brakeman command:  ${BRAKEMAN_COMMAND:-(none: not a Ruby project or Brakeman not installed, Brakeman step is skipped)}
 Extra gate:        ${EXTRA_GATE_COMMAND:-(none: no package.json gate script and no SQUAD_EXTRA_GATE_COMMAND, extra gate is skipped)}$EXTRA_GATE_SCOPE_NOTE
+Screens:           ${SCREENS_COMMAND:-(none: no bin/verify and no SQUAD_SCREENS_COMMAND; changed screens are not photographed)}
 Wait timeout:      $WAIT_TIMEOUT_SECONDS seconds
 Review rounds:     $REVIEW_MAX_ROUNDS maximum
 Manager model:     $MANAGER_MODEL
@@ -6011,6 +6224,7 @@ generate_schemas
 printf '%s\n' "$RUBOCOP_COMMAND" > "$SQUAD_DIR/rubocop-command.txt"
 printf '%s\n' "$BRAKEMAN_COMMAND" > "$SQUAD_DIR/brakeman-command.txt"
 printf '%s\n' "$EXTRA_GATE_COMMAND" > "$SQUAD_DIR/extra-gate-command.txt"
+printf '%s\n' "$SCREENS_COMMAND" > "$SQUAD_DIR/screens-command.txt"
 printf '%s\n' "$EXTRA_GATE_SCOPE" > "$SQUAD_DIR/extra-gate-command.scope"
 
 # --- Generated helper scripts and Manager prompt ------------------------------

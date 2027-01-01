@@ -82,6 +82,11 @@ IDs are stable so that these overrides keep working.
 
 - [DOC-001] Does a sentence this PR writes or leaves standing - in a doc, an ADR, a migration note, a port's doc comment - still describe what the code now does? Quote the sentence and the line that contradicts it. Prose nobody edited is in scope when the change under review falsified it.
 
+## Screens and user-facing copy
+
+- [UI-001] When screenshots of the changed screens are attached, does what is VISIBLE match the acceptance criteria - the layout at the widths in use, every state the change introduces (empty, loading, error, success), the copy as rendered - and does nothing else on the screen change that the diff did not intend? Name the image and what is wrong in it. A screen the change touched for which no image was taken is a finding, not a pass.
+- [JA-001] Does every user-facing Japanese string read as an operator in this business would write it, not as a translation of the English identifier? Name the literal rendering - a counter such as 1夜 where one night is 1泊, English word order, a katakana loan where the project uses a Japanese term, a politeness level or full-width/half-width use that breaks the project's writing rules - and the phrase the project's terminology would use. Judge against the project's writing and terminology files when they exist; a string that contradicts them is a finding even when it is grammatical.
+
 ## Performance
 
 - [PERF-001] Does it introduce an N+1 or a query inside a loop?
