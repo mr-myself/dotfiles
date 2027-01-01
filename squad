@@ -2125,12 +2125,15 @@ if [[ "${#IMAGE_ARGS[@]}" -gt 0 ]]; then
 else
   set --
 fi
+# The PROMPT goes BEFORE the image flags. `-i <FILE>...` is variadic: placed
+# after it, the prompt was read as one more image path and the lens died in a
+# second with no review. Found on the first real run that took screenshots.
 codex -a never -s read-only -c "model_reasoning_effort=\"$REVIEW_REASONING\"" exec \
   --json \
   --output-schema "$SCHEMA_FILE" \
   -o "$RESULT_FILE" \
-  "$@" \
-  "$(cat "$TASK_FILE")" |
+  "$(cat "$TASK_FILE")" \
+  "$@" |
   tee "$STREAM_FILE" |
   jq --unbuffered -r '
     if .type == "item.started" then "[started] \(.item.type // "item")"

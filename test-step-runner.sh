@@ -415,6 +415,14 @@ screens
 check_eq "a failing screenshot command reports its status" "7" "$(cat "$GEN_S/screens-status.txt")"
 check_contains "the correctness lens attaches the PNGs" "$(cat "$GEN_S/run-review")" 'IMAGE_ARGS+=(-i "$png")'
 check_contains "...but the security lens does not" "$(cat "$GEN_S/run-review")" 'if [[ "$LENS" == "correctness" ]]; then'
+# -i is variadic: the prompt must come before the image flags or it is eaten as a path
+prompt_line="$(grep -n -F '"$(cat "$TASK_FILE")" \' "$GEN_S/run-review" | head -1 | cut -d: -f1)"
+images_line="$(grep -n -F '  "$@" |' "$GEN_S/run-review" | head -1 | cut -d: -f1)"
+if [[ -n "$prompt_line" && -n "$images_line" && "$prompt_line" -lt "$images_line" ]]; then
+  ok "the review prompt precedes the variadic image flags"
+else
+  no "the review prompt precedes the variadic image flags" "prompt at [$prompt_line], images at [$images_line]"
+fi
 check_contains "the prompt has a screens step" "$(cat "$GEN/manager-prompt.md" "$GEN"/guide/*.md)" "run-step' screens"
 check_contains "the prompt teaches copy as an operator writes it" "$(cat "$GEN"/guide/implement.md)" "1泊, not 1夜"
 echo ""
