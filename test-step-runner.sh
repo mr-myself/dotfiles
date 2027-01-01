@@ -256,6 +256,18 @@ check_absent "...not the implementation session" "$fix_line" "cccccccc-0000-0000
 check_eq "the fresh session id is recorded" "$(sed -n 's/.*coder-status.txt squad-run-1-coder \([0-9a-f-]*\) .*/\1/p' <<< "$fix_line")" \
   "$(cat "$GEN/coder-session.txt")"
 
+# screenshots the Coder reports come back absolute and land in screens/
+mkdir -p "$REPO/test-results" && printf 'png' > "$REPO/test-results/after.png" && printf 'png' > "$REPO/test-results/before.png"
+printf '{"summary":"ui","screenshots":["test-results/after.png"],"remaining_issues":["see test-results/before.png"]}\n' > "$GEN/coder-result.txt"
+out="$("$GEN/run-step" coder initial 2>&1)"
+check_contains "a relative screenshot path is shown absolute" "$out" "imgcat $REPO/test-results/after.png"
+check_contains "an image mentioned anywhere in the report is picked up too" "$out" "imgcat $REPO/test-results/before.png"
+check_file "the Coder's screenshot is copied for the correctness lens" "$GEN/screens/coder-01-after.png"
+check_contains "the Coder system prompt demands absolute paths" "$(cat "$GEN/run-coder")" "is an ABSOLUTE path; never a relative one"
+check_contains "the coder schema has a screenshots field" "$(cat "$GEN/coder-schema.json")" '"screenshots"'
+check_contains "the core prompt forbids relative paths to PO" "$CORE" "Every path you show PO is ABSOLUTE"
+rm -rf "$GEN/screens"
+
 # resume mode, generated with SQUAD_CODER_FIX_SESSION=resume
 GEN_R="$SQUAD_STATE_ROOT/runs/run-resume"
 SQUAD_CODER_FIX_SESSION=resume SQUAD_GEN_RUN_ID=run-resume \

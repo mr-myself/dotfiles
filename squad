@@ -736,7 +736,8 @@ SCHEMA
     "test_status": { "type": "string", "enum": ["pass", "fail", "blocked"] },
     "rubocop_status": { "type": "string", "enum": ["pass", "fail", "blocked"] },
     "brakeman_status": { "type": "string", "enum": ["pass", "fail", "blocked"] },
-    "remaining_issues": { "type": "array", "items": { "type": "string" } }
+    "remaining_issues": { "type": "array", "items": { "type": "string" } },
+    "screenshots": { "type": "array", "items": { "type": "string" } }
   },
   "required": [
     "summary",
@@ -1935,7 +1936,7 @@ if [[ -n "$CODER_MODEL" ]]; then
 fi
 claude -p \
   --dangerously-skip-permissions \
-  --append-system-prompt "Never run 'tmux kill-server' under any circumstances, with or without -L or TMUX_TMPDIR. Never run tmux commands that kill sessions, windows, panes, or servers unless the PO explicitly requests that exact tmux operation. If temporary tmux test servers are created, leave them running and report the cleanup command instead of executing it. Comment only what the code cannot say: no comment that restates the code, and none that narrates the change - the diff already says what changed. A comment must still make sense to someone reading the file months from now with no access to this squad, so never write a review checklist ID such as SEC-001, a review round or lens name, a squad or run ID, a squad artifact path, a date, or 'per PO request' into source code; give the reason the code is this way, or leave the comment out. Write code comments, commit messages and pull-request descriptions in English, unless the project's own rules or the language of the comments already in the files you edit call for another language, in which case follow the project." \
+  --append-system-prompt "Never run 'tmux kill-server' under any circumstances, with or without -L or TMUX_TMPDIR. Never run tmux commands that kill sessions, windows, panes, or servers unless the PO explicitly requests that exact tmux operation. If temporary tmux test servers are created, leave them running and report the cleanup command instead of executing it. Comment only what the code cannot say: no comment that restates the code, and none that narrates the change - the diff already says what changed. A comment must still make sense to someone reading the file months from now with no access to this squad, so never write a review checklist ID such as SEC-001, a review round or lens name, a squad or run ID, a squad artifact path, a date, or 'per PO request' into source code; give the reason the code is this way, or leave the comment out. Write code comments, commit messages and pull-request descriptions in English, unless the project's own rules or the language of the comments already in the files you edit call for another language, in which case follow the project. Every file path in your report that someone may need to open - a screenshot above all - is an ABSOLUTE path; never a relative one. Put every screenshot or rendered image you produced into the screenshots field of your structured report, as absolute paths." \
   "${SESSION_ARGS[@]}" \
   --output-format stream-json \
   --include-partial-messages \
@@ -4322,6 +4323,30 @@ case "$SHOW" in
     ;;
   coder)
     cat "$T/coder-result.txt" 2>/dev/null || printf '(no result file)\n'
+    # Screenshots the Coder took, as ABSOLUTE paths PO can open, whatever
+    # form the Coder reported them in - a relative path under the worktree
+    # is resolved. They are also copied into screens/ so the correctness
+    # lens gets them attached like the screens step's own.
+    SHOTS="$(
+      jq -r '[ (.screenshots // [])[]?, (.. | strings | match("[^ \"'"'"'()<>]+\\.(png|jpe?g|webp)"; "ig") | .string) ] | unique | .[]' \
+        "$T/coder-result.txt" 2>/dev/null || true
+    )"
+    if [[ -n "$SHOTS" ]]; then
+      n=0
+      printf 'Screenshots from the Coder (absolute paths; show PO with imgcat):\n'
+      while IFS= read -r shot; do
+        [[ -n "$shot" ]] || continue
+        case "$shot" in /*) abs="$shot" ;; *) abs="$WORKDIR/$shot" ;; esac
+        if [[ -f "$abs" ]]; then
+          printf '  imgcat %s\n' "$abs"
+          mkdir -p "$T/screens"
+          n=$((n + 1))
+          cp -f "$abs" "$T/screens/coder-$(printf '%02d' "$n")-$(basename "$abs")" 2>/dev/null || true
+        else
+          printf '  (reported but not found: %s)\n' "$abs"
+        fi
+      done <<< "$SHOTS"
+    fi
     ;;
   gates)
     tail_on_failure "RuboCop" "$T/rubocop-status.txt" "$T/rubocop-result.txt"
@@ -4967,6 +4992,10 @@ in the same turn. A hook clears the waiting badge when PO replies; you need not.
   EVERY failure around the delta falls back to the FULL diff. A pass reached at
   delta scope is provisional: one more round, which classify-diff makes a full
   confirmation round, is the only final pass.
+- Every path you show PO is ABSOLUTE - a screenshot above all, as an
+  'imgcat /full/path.png' line they can run as-is. A relative path is a thing
+  PO cannot open. run-step prints the Coder's and the screens step's images
+  that way; keep them that way in your own reports.
 - The Coder's own system prompt carries the writing conventions below; do not
   restate them in task files. A fix task MUST say that a finding's checklist
   ID belongs in the task file only and must not appear in the code.
