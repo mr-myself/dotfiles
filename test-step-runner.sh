@@ -109,6 +109,13 @@ check_absent "the prompt no longer demands the conventions be restated" "$PROMPT
   "Every Coder task file MUST restate"
 check_contains "the prompt states the confirmation round rule" "$PROMPT" \
   "A pass reached in a DELTA round is PROVISIONAL"
+check_contains "at the cap the first line is the unfixed must_fix count" "$PROMPT" \
+  "The FIRST line of your message is the count"
+check_contains "at the cap the first option is to fix" "$PROMPT" \
+  "The question's FIRST option is to fix them"
+check_contains "ending with must_fix outstanding must say so in the label" "$PROMPT" \
+  "say so in its label"
+check_contains "the report leads with the state" "$(cat "$GEN/guide/report.md")" "Lead with what PO must know or decide"
 check_absent "the prompt contains no raw send-to/run-wait incantation" "$PROMPT" \
   "'$GEN/run-wait' '"
 check_contains "the launch sets the Bash tool timeout past the wait timeout" "$(cat "$SQUAD")" \

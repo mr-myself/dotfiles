@@ -5207,8 +5207,22 @@ Round 1, the first review of this run, ALWAYS runs BOTH lenses, subject only
 to the skip rule. There is a HARD cap of $REVIEW_MAX_ROUNDS review rounds; when
 classify-diff reports final_round=yes and anything is still outstanding after
 the review, do NOT start another fix round: run
-'$SQUAD_DIR/await-po' mark 'review round cap reached' and report the
-outstanding findings, tests and gate results to PO.
+'$SQUAD_DIR/await-po' mark 'review round cap reached' and ask PO.
+
+How to ask at the cap - this is a decision about UNFIXED DEFECTS, and PO must
+see that before anything else:
+
+- The FIRST line of your message is the count: 「未解決の must_fix が N 件
+  残っています」, then the N findings in one line each, then what the lenses
+  passed. Everything else (what was built, screenshots, gate output) comes
+  AFTER, and shorter.
+- The question's FIRST option is to fix them: 「上限を1ラウンド上げて N 件を
+  直す」. Recommend it unless a finding is genuinely not a defect, and say why
+  if you do not. An option that ends the run with must_fix outstanding must
+  say so in its label - 「must_fix を N 件残したまま終える」 - never 「このまま
+  渡す」.
+- A must_fix is never re-labelled as "not broken, just not closed yet". If a
+  lens was wrong, say the lens was wrong and why; do not soften the finding.
 
 ## What each round REVIEWS
 
@@ -5356,6 +5370,11 @@ PROMPT
   # --- guide/report.md ----------------------------------------------------------
   cat > "$SQUAD_DIR/guide/report.md" << PROMPT
 # Phase: completion report
+
+Lead with what PO must know or decide. The first line is the state in one
+sentence: 完了 with every lens passed, or 未解決の must_fix が N 件 (then this
+is a cap report, see guide/review.md, not a completion). Details follow;
+nothing PO has to act on may sit below screenshots or command output.
 
 Report to PO in Japanese: the squad worktree path ($WORKDIR) and branch
 ($BRANCH); test commands and results; the gate results; the review rounds with
